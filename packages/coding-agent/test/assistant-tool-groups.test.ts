@@ -1,8 +1,9 @@
 import { type AssistantMessage, fauxAssistantMessage, fauxThinking, fauxToolCall } from "@earendil-works/pi-ai";
-import { Container, type TuiMouseEvent } from "@earendil-works/pi-tui";
+import { Text, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { describe, expect, test } from "vitest";
 import { codemodeRenderers } from "../src/extensions/codemode/renderer.ts";
 import { AssistantMessageComponent } from "../src/modes/interactive/components/assistant-message.ts";
+import { ToolCallTranscript } from "../src/modes/interactive/components/tool-call-transcript.ts";
 import { ToolExecutionComponent } from "../src/modes/interactive/components/tool-execution.ts";
 import { ToolExecutionGroup } from "../src/modes/interactive/components/tool-execution-group.ts";
 import { createInteractiveTui } from "../src/modes/interactive/interactive-mode.ts";
@@ -10,6 +11,29 @@ import { initTheme, theme } from "../src/modes/interactive/theme/theme.ts";
 import { stripAnsi } from "../src/utils/ansi.ts";
 
 describe("assistant tool groups", () => {
+	test("summarizes a details-only result from an untyped tool", () => {
+		initTheme("dark");
+		const ui = createInteractiveTui({ tuiMode: "fullscreen", showHardwareCursor: false, logDirectory: "/tmp" });
+		const call = fauxToolCall("custom_tool", {});
+		const tool = new ToolExecutionComponent(
+			call.name,
+			call.id,
+			call.arguments,
+			{ showImages: false },
+			{ renderResult: () => new Text("details preview") },
+			ui,
+			"/tmp",
+		);
+		const group = new ToolExecutionGroup(false, 1);
+		group.setCalls([tool]);
+		// A JavaScript extension can omit the typed content field.
+		const liveResult = { details: {}, isError: false } as unknown as Parameters<
+			ToolExecutionComponent["updateResult"]
+		>[0];
+		tool.updateResult(liveResult);
+		expect(stripAnsi(group.render(100).join("\n"))).toContain("Tool activity · 1 call · 0 failed · ≈0 result tokens");
+	});
+
 	test("labels mixed activity, sums final results, and shows cards only when expanded", () => {
 		initTheme("dark");
 		const ui = createInteractiveTui({ tuiMode: "fullscreen", showHardwareCursor: false, logDirectory: "/tmp" });
@@ -26,8 +50,7 @@ describe("assistant tool groups", () => {
 			"/tmp",
 		);
 		const group = new ToolExecutionGroup(false, 1);
-		group.addCall(first, () => firstCard);
-		group.addCall(second, () => secondCard);
+		group.setCalls([firstCard, secondCard]);
 		secondCard.updateResult({ content: [{ type: "text", text: "error!" }], isError: true, durationMs: 1800 });
 		firstCard.updateResult({ content: [{ type: "text", text: "ignored partial result" }], isError: false }, true);
 		const rendered = (width = 110) => stripAnsi(group.render(width).join("\n")).trim();
@@ -72,7 +95,7 @@ describe("assistant tool groups", () => {
 		const call = fauxToolCall("codemode", { code: "text('fixture');" });
 		const tool = new ToolExecutionComponent(call.name, call.id, call.arguments, {}, codemodeRenderers, ui, "/tmp");
 		const group = new ToolExecutionGroup(false, 1);
-		group.addCall(call, () => tool);
+		group.setCalls([tool]);
 		tool.updateResult({
 			content: [
 				{
@@ -105,9 +128,9 @@ describe("assistant tool groups", () => {
 		expect(preview.join("\n")).not.toContain("last result");
 		expect(click(firstResult, preview.length)).toBe(true);
 		expect(render().join("\n")).toContain("last result");
-		group.setExpanded(false);
+		group.setOpen(false);
 		expect(render().join("\n")).not.toContain("first result");
-		group.setExpanded(true);
+		group.setOpen(true);
 		expect(render().join("\n")).toContain("last result");
 	});
 
@@ -115,42 +138,19 @@ describe("assistant tool groups", () => {
 		initTheme("dark");
 		const width = 110;
 		const ui = createInteractiveTui({ tuiMode: "fullscreen", showHardwareCursor: false, logDirectory: "/tmp" });
-		const transcript = new Container();
-		let previous: AssistantMessageComponent | undefined;
+		const transcript = new ToolCallTranscript({ grouped: () => true, expanded: () => false, outputPad: () => 0 });
 		const append = (content: AssistantMessage["content"]) => {
-			const component = new AssistantMessageComponent(
-				undefined,
-				true,
-				undefined,
-				"",
-				0,
-				[],
-				undefined,
-				undefined,
-				undefined,
-				{
-					leadingGroup: previous?.getTrailingToolGroup(),
-					createTool: (call) => {
-						const card = new ToolExecutionComponent(
-							call.name,
-							call.id,
-							call.arguments,
-							{},
-							undefined,
-							ui,
-							"/tmp",
-						);
-						card.updateResult({ content: [{ type: "text", text: "result" }], isError: false, durationMs: 1000 });
-						return card;
-					},
-					isExpanded: () => false,
-				},
-			);
 			const message = fauxAssistantMessage(content, { stopReason: "toolUse" });
-			component.updateContent(message, true);
-			component.updateContent(message, false);
+			const component = new AssistantMessageComponent(message, true, undefined, "", 0);
 			transcript.addChild(component);
-			previous = component;
+			const cards = content
+				.filter((part) => part.type === "toolCall")
+				.map((call) => {
+					const card = new ToolExecutionComponent(call.name, call.id, call.arguments, {}, undefined, ui, "/tmp");
+					card.updateResult({ content: [{ type: "text", text: "result" }], isError: false, durationMs: 1000 });
+					return card;
+				});
+			transcript.setToolCards(component, cards);
 		};
 		const marker = { ...fauxThinking(""), thinkingSignature: "opaque fixture" };
 		const script = (code: string) => fauxToolCall("codemode", { code });
@@ -202,53 +202,63 @@ describe("assistant tool groups", () => {
 	])("applies the boundary for $name within one message", ({ block, groups }) => {
 		initTheme("dark");
 		const ui = createInteractiveTui({ tuiMode: "fullscreen", showHardwareCursor: false, logDirectory: "/tmp" });
-		const component = new AssistantMessageComponent(
-			undefined,
-			true,
-			undefined,
-			"",
-			0,
-			[],
-			undefined,
-			undefined,
-			undefined,
-			{
-				createTool: (call) =>
-					new ToolExecutionComponent(call.name, call.id, call.arguments, {}, undefined, ui, "/tmp"),
-				isExpanded: () => false,
-			},
-		);
 		const message = fauxAssistantMessage(
 			[fauxToolCall("read", { path: "one" }), block, fauxToolCall("read", { path: "two" })],
 			{ stopReason: "toolUse" },
 		);
-		component.updateContent(message);
-		const summaries = component
+		const transcript = new ToolCallTranscript({ grouped: () => true, expanded: () => false, outputPad: () => 0 });
+		const component = new AssistantMessageComponent(message, true, undefined, "", 0);
+		transcript.addChild(component);
+		transcript.setToolCards(
+			component,
+			message.content
+				.filter((part) => part.type === "toolCall")
+				.map((call) => new ToolExecutionComponent(call.name, call.id, call.arguments, {}, undefined, ui, "/tmp")),
+		);
+		const summaries = transcript
 			.render(80)
 			.map(stripAnsi)
 			.filter((line) => line.startsWith("▸ Reading files"));
 		expect(summaries).toHaveLength(groups);
 	});
 
+	test("preserves the original row objects when changing the presentation", () => {
+		initTheme("dark");
+		const ui = createInteractiveTui({ tuiMode: "fullscreen", showHardwareCursor: false, logDirectory: "/tmp" });
+		let grouped = false;
+		const transcript = new ToolCallTranscript({ grouped: () => grouped, expanded: () => false, outputPad: () => 0 });
+		const first = fauxToolCall("read", { path: "one" });
+		const second = fauxToolCall("read", { path: "two" });
+		const firstCard = new ToolExecutionComponent(first.name, first.id, first.arguments, {}, undefined, ui, "/tmp");
+		const secondCard = new ToolExecutionComponent(
+			second.name,
+			second.id,
+			second.arguments,
+			{},
+			undefined,
+			ui,
+			"/tmp",
+		);
+		const assistant = new AssistantMessageComponent(fauxAssistantMessage([first, second], { stopReason: "toolUse" }));
+		const transient = new Text("Transient row", 0, 0);
+		transcript.addChild(assistant);
+		transcript.setToolCards(assistant, [firstCard]);
+		transcript.addChild(transient);
+		transcript.setToolCards(assistant, [firstCard, secondCard]);
+		const rows = [...transcript.children];
+		const preview = transcript.render(80);
+		grouped = true;
+		const collapsed = transcript.render(80).map(stripAnsi);
+		expect(collapsed.filter((line) => line.includes("Reading files"))).toHaveLength(2);
+		grouped = false;
+		expect(transcript.render(80)).toEqual(preview);
+		expect(transcript.children.every((row, i) => row === rows[i])).toBe(true);
+		expect(transcript.children[2]).toBe(transient);
+	});
+
 	test("keeps groups in content order and splits at hidden thinking and text", () => {
 		initTheme("dark");
 		const ui = createInteractiveTui({ tuiMode: "fullscreen", showHardwareCursor: false, logDirectory: "/tmp" });
-		const component = new AssistantMessageComponent(
-			undefined,
-			true,
-			undefined,
-			"",
-			0,
-			[],
-			undefined,
-			undefined,
-			undefined,
-			{
-				createTool: (call) =>
-					new ToolExecutionComponent(call.name, call.id, call.arguments, {}, undefined, ui, "/tmp"),
-				isExpanded: () => false,
-			},
-		);
 		const message = fauxAssistantMessage(
 			[
 				fauxToolCall("read", { path: "first" }),
@@ -264,8 +274,16 @@ describe("assistant tool groups", () => {
 			],
 			{ stopReason: "toolUse" },
 		);
-		component.updateContent(message, true);
-		const lines = component.render(80).map((line) => stripAnsi(line).trim());
+		const transcript = new ToolCallTranscript({ grouped: () => true, expanded: () => false, outputPad: () => 0 });
+		const component = new AssistantMessageComponent(message, true, undefined, "", 0);
+		transcript.addChild(component);
+		transcript.setToolCards(
+			component,
+			message.content
+				.filter((part) => part.type === "toolCall")
+				.map((call) => new ToolExecutionComponent(call.name, call.id, call.arguments, {}, undefined, ui, "/tmp")),
+		);
+		const lines = transcript.render(80).map((line) => stripAnsi(line).trim());
 		expect(lines[lines.indexOf("Visible boundary") + 1]).toBe("");
 		expect(lines.filter(Boolean)).toEqual([
 			"▸ Reading files · 2 calls · 2 pending",

@@ -191,6 +191,7 @@ import {
 } from "./components/status-indicator.ts";
 import { ThemedText } from "./components/themed-text.ts";
 import { ThinkingSelectorComponent } from "./components/thinking-selector.ts";
+import { ToolCallTranscript } from "./components/tool-call-transcript.ts";
 import { ToolExecutionComponent } from "./components/tool-execution.ts";
 import { TreeSelectorComponent } from "./components/tree-selector.ts";
 import { TrustSelectorComponent } from "./components/trust-selector.ts";
@@ -293,7 +294,11 @@ type CompactionCostNotice = {
 	usage: Usage;
 };
 
-type RenderSessionItem = AgentMessage | Extract<SessionEntry, { type: "custom" | "usage" }> | CompactionCostNotice;
+type RenderSessionItem =
+	| AgentMessage
+	| Extract<SessionEntry, { type: "custom" | "usage" }>
+	| CompactionCostNotice
+	| { type: "tool_group_boundary" };
 
 function isCustomSessionEntry(item: RenderSessionItem): item is Extract<SessionEntry, { type: "custom" }> {
 	return "type" in item && item.type === "custom";
@@ -478,7 +483,7 @@ export class InteractiveMode {
 	private ui: TUI;
 	private mainScreenRenderState: TuiMainScreenRenderState | undefined;
 	private loadedResourcesContainer: Container;
-	private chatContainer: Container;
+	private chatContainer: ToolCallTranscript;
 	private documentContainer: Container;
 	private transcriptScrollView: TuiLayouts.ScrollView | undefined;
 	private fullscreenLayoutRoot: Component | undefined;
@@ -689,7 +694,11 @@ export class InteractiveMode {
 		this.ui.setClearOnShrink(this.settingsManager.getClearOnShrink());
 		this.headerContainer = new Container();
 		this.loadedResourcesContainer = new Container();
-		this.chatContainer = new Container();
+		this.chatContainer = new ToolCallTranscript({
+			grouped: () => this.shouldGroupToolCalls(),
+			expanded: () => this.getToolCallsExpanded(),
+			outputPad: () => this.outputPad,
+		});
 		this.documentContainer = new Container();
 		this.documentContainer.addChild(this.headerContainer);
 		this.documentContainer.addChild(this.loadedResourcesContainer);
@@ -2453,7 +2462,10 @@ export class InteractiveMode {
 
 	private getToolCallsExpanded(): boolean {
 		if (this.renderer.mode === "regular") return this.toolOutputExpanded;
-		return this.toolCallExpansionOverride ?? (this.toolCallDisplay === "expanded" || this.toolOutputExpanded);
+		return (
+			this.toolCallExpansionOverride ??
+			(this.toolCallDisplay === "expanded" || (this.toolCallDisplay === "preview" && this.toolOutputExpanded))
+		);
 	}
 
 	private loadToolCallDisplay(): void {
@@ -2487,11 +2499,7 @@ export class InteractiveMode {
 		return component;
 	}
 
-	private createAssistantComponent(
-		meta?: { messageId?: string; timestamp?: string },
-		createTool?: (call: ToolCall) => ToolExecutionComponent,
-	): AssistantMessageComponent {
-		const previous = this.chatContainer.children.at(-1);
+	private createAssistantComponent(meta?: { messageId?: string; timestamp?: string }): AssistantMessageComponent {
 		return new AssistantMessageComponent(
 			undefined,
 			this.hideThinkingBlock,
@@ -2502,20 +2510,29 @@ export class InteractiveMode {
 			meta?.messageId,
 			meta?.timestamp,
 			() => this.getCodeFenceChrome(),
-			createTool && {
-				leadingGroup: previous instanceof AssistantMessageComponent ? previous.getTrailingToolGroup() : undefined,
-				createTool,
-				isExpanded: () => this.getToolCallsExpanded(),
-			},
 		);
+	}
+
+	private syncToolCards(assistant: AssistantMessageComponent, message: AssistantMessage): void {
+		const previous = new Map(this.chatContainer.getToolCards(assistant).map((card) => [card.getToolCallId(), card]));
+		const next = new Map<string, ToolExecutionComponent>();
+		for (const call of message.content) {
+			if (call.type !== "toolCall" || next.has(call.id)) continue;
+			const existing = previous.get(call.id);
+			const card = existing ?? this.createToolExecution(call.name, call.id, call.arguments);
+			if (existing) card.updateArgs(call.arguments);
+			next.set(call.id, card);
+			this.pendingTools.set(call.id, card);
+		}
+		for (const id of previous.keys()) {
+			if (!next.has(id)) this.pendingTools.delete(id);
+		}
+		this.chatContainer.setToolCards(assistant, [...next.values()]);
 	}
 
 	private *getChatTools(): Iterable<ToolExecutionComponent> {
 		for (const component of this.chatContainer.children) {
 			if (component instanceof ToolExecutionComponent) yield component;
-			if (component instanceof AssistantMessageComponent) {
-				for (const group of component.getToolGroups()) yield* group.getCalls();
-			}
 		}
 	}
 
@@ -3975,19 +3992,11 @@ export class InteractiveMode {
 					this.updatePendingMessagesDisplay();
 					this.ui.requestRender();
 				} else if (event.message.role === "assistant") {
-					this.streamingComponent = this.createAssistantComponent(
-						undefined,
-						this.shouldGroupToolCalls()
-							? (call) => {
-									const tool = this.createToolExecution(call.name, call.id, call.arguments);
-									this.pendingTools.set(call.id, tool);
-									return tool;
-								}
-							: undefined,
-					);
+					this.streamingComponent = this.createAssistantComponent();
 					this.streamingMessage = event.message;
 					this.chatContainer.addChild(this.streamingComponent);
 					this.streamingComponent.updateContent(this.streamingMessage, true);
+					this.syncToolCards(this.streamingComponent, this.streamingMessage);
 					this.ui.requestRender();
 				}
 				break;
@@ -3996,18 +4005,7 @@ export class InteractiveMode {
 				if (this.streamingComponent && event.message.role === "assistant") {
 					this.streamingMessage = event.message;
 					this.streamingComponent.updateContent(this.streamingMessage, true);
-
-					for (const content of this.streamingMessage.content) {
-						if (content.type !== "toolCall") continue;
-						const tool = this.pendingTools.get(content.id);
-						if (tool) {
-							tool.updateArgs(content.arguments);
-						} else {
-							const component = this.createToolExecution(content.name, content.id, content.arguments);
-							this.chatContainer.addChild(component);
-							this.pendingTools.set(content.id, component);
-						}
-					}
+					this.syncToolCards(this.streamingComponent, this.streamingMessage);
 					this.ui.requestRender();
 				}
 				break;
@@ -4026,6 +4024,7 @@ export class InteractiveMode {
 						this.streamingMessage.errorMessage = errorMessage;
 					}
 					this.streamingComponent.updateContent(this.streamingMessage, false);
+					this.syncToolCards(this.streamingComponent, this.streamingMessage);
 
 					if (this.streamingMessage.stopReason === "aborted" || this.streamingMessage.stopReason === "error") {
 						if (!errorMessage) {
@@ -4102,6 +4101,7 @@ export class InteractiveMode {
 					this.streamingComponent = undefined;
 					this.streamingMessage = undefined;
 				}
+				for (const tool of this.pendingTools.values()) tool.markIncomplete();
 				this.pendingTools.clear();
 
 				this.ui.requestRender();
@@ -4473,6 +4473,10 @@ export class InteractiveMode {
 		}
 
 		for (const item of items) {
+			if ("type" in item && item.type === "tool_group_boundary") {
+				this.chatContainer.addChild(new Spacer(0));
+				continue;
+			}
 			if (isCustomSessionEntry(item)) {
 				this.addCustomEntryToChat(item);
 				continue;
@@ -4510,16 +4514,13 @@ export class InteractiveMode {
 					}
 					return component;
 				};
-				if (this.shouldGroupToolCalls()) {
-					const assistant = this.createAssistantComponent(displayMeta, createTool);
-					assistant.updateContent(message);
-					this.chatContainer.addChild(assistant);
-				} else {
-					this.addMessageToChat(message, displayMeta);
-					for (const content of message.content) {
-						if (content.type === "toolCall") this.chatContainer.addChild(createTool(content));
-					}
-				}
+				const assistant = this.createAssistantComponent(displayMeta);
+				assistant.updateContent(message);
+				this.chatContainer.addChild(assistant);
+				this.chatContainer.setToolCards(
+					assistant,
+					message.content.filter((part) => part.type === "toolCall").map(createTool),
+				);
 				if (message.stopReason !== "aborted" && message.stopReason !== "error") {
 					const miss = cacheMisses.get(message);
 					if (miss) this.addCacheMissNotice(miss);
@@ -4542,6 +4543,7 @@ export class InteractiveMode {
 		}
 
 		for (const [toolCallId, component] of renderedPendingTools) {
+			if (!this.session.isStreaming) component.markIncomplete();
 			this.pendingTools.set(toolCallId, component);
 		}
 		this.ui.requestRender();
@@ -4556,19 +4558,30 @@ export class InteractiveMode {
 		// Selection coordinates point into the transcript being replaced (#9311).
 		if (this.renderer instanceof TuiAltScreen) this.renderer.resetTextSelection();
 		const messageMeta = new Map<AgentMessage, { id: string; timestamp: string }>();
-		const items = entries.flatMap((entry): RenderSessionItem[] => {
+		let firstAfterCompaction: string | undefined;
+		const leading = entries[0];
+		if (leading?.type === "compaction") {
+			const branch = this.sessionManager.getBranch();
+			const cut = branch.findIndex((entry) => entry.id === leading.id);
+			if (cut !== -1) firstAfterCompaction = branch[cut + 1]?.id;
+		}
+		const items: RenderSessionItem[] = [];
+		for (const entry of entries) {
+			// Replay puts the compaction summary first, but grouping still stops at its chronological cut.
+			if (entry.id === firstAfterCompaction) items.push({ type: "tool_group_boundary" });
 			if (entry.type === "custom" || (entry.type === "usage" && entry.kind === "cache_warm")) {
-				return [entry];
+				items.push(entry);
+				continue;
 			}
 			const messages = sessionEntryToContextMessages(entry);
 			for (const msg of messages) {
 				messageMeta.set(msg, { id: entry.id, timestamp: entry.timestamp });
+				items.push(msg);
 			}
 			if ((entry.type === "compaction" || entry.type === "branch_summary") && entry.usage && messages.length > 0) {
-				return [...messages, { type: "compaction_cost", kind: entry.type, usage: entry.usage }];
+				items.push({ type: "compaction_cost", kind: entry.type, usage: entry.usage });
 			}
-			return messages;
-		});
+		}
 		this.renderSessionItems(items, messageMeta, options);
 	}
 
@@ -4730,6 +4743,14 @@ export class InteractiveMode {
 
 	private canRebuildToolTranscript(): boolean {
 		return !this.session.isStreaming && !this.session.isCompacting && !this.session.isBashRunning;
+	}
+
+	private relayoutToolTranscript(): void {
+		if (this.renderer instanceof TuiAltScreen) this.renderer.resetTextSelection();
+		this.chatContainer.resetGroupViews();
+		const expanded = this.getToolCallsExpanded();
+		for (const tool of this.getChatTools()) tool.setExpanded(expanded);
+		this.ui.requestRender();
 	}
 
 	private rebuildChatFromMessages(): void {
@@ -5034,23 +5055,23 @@ export class InteractiveMode {
 	}
 
 	private setToolsExpanded(expanded: boolean): void {
-		if (expanded === this.toolOutputExpanded && expanded === this.toolCallExpansionOverride) return;
+		const fullscreen = this.ui.mode === "fullscreen";
+		if (expanded === this.toolOutputExpanded && (!fullscreen || expanded === this.toolCallExpansionOverride)) return;
 
 		this.toolOutputExpanded = expanded;
-		this.toolCallExpansionOverride = expanded;
+		if (fullscreen) this.toolCallExpansionOverride = expanded;
 		const activeHeader = this.customHeader ?? this.builtInHeader;
 		if (isExpandable(activeHeader)) {
 			activeHeader.setExpanded(expanded);
 		}
 		for (const container of [this.loadedResourcesContainer, this.chatContainer, this.pendingMessagesContainer]) {
 			for (const child of container.children) {
-				if (child instanceof AssistantMessageComponent) {
-					for (const group of child.getToolGroups()) group.setExpanded(expanded);
-				} else if (isExpandable(child)) {
+				if (isExpandable(child)) {
 					child.setExpanded(expanded);
 				}
 			}
 		}
+		if (fullscreen && this.toolCallDisplay === "collapsed") this.chatContainer.setGroupsOpen(expanded);
 		this.showStatus(`Tool output: ${expanded ? "expanded" : "collapsed"}`);
 	}
 
@@ -5524,10 +5545,11 @@ export class InteractiveMode {
 							this.showStatus("Wait for the current run before changing tool display");
 							return;
 						}
+						const previous = this.toolCallDisplay;
 						this.settingsManager.setToolCallDisplay(display);
-						this.toolCallDisplay = display;
-						this.toolCallExpansionOverride = display === "expanded";
-						if (this.ui.mode === "fullscreen") this.rebuildChatFromMessages();
+						this.loadToolCallDisplay();
+						selector?.getSettingsList().updateValue("tool-call-display", this.toolCallDisplay);
+						if (this.ui.mode === "fullscreen" && this.toolCallDisplay !== previous) this.relayoutToolTranscript();
 					},
 					onMermaidRenderingModeChange: (mode) => {
 						this.settingsManager.setMermaidRenderingMode(mode);
@@ -5609,7 +5631,7 @@ export class InteractiveMode {
 							return;
 						}
 						this.settingsManager.setTuiMode(mode);
-						if (rebuild) this.rebuildChatFromMessages();
+						if (rebuild) this.relayoutToolTranscript();
 						if (!this.activeStatusIndicator) this.statusContainer.clear();
 						this.showStatus(`TUI mode: ${mode}`);
 					},

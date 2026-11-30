@@ -1,9 +1,11 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, ToolCall, ToolResultMessage, Usage } from "@earendil-works/pi-ai";
-import { Container, Text, type TUI } from "@earendil-works/pi-tui";
+import { Text, type TUI } from "@earendil-works/pi-tui";
 import { beforeAll, describe, expect, test, vi } from "vitest";
 import type { AgentSessionEvent } from "../../../src/core/agent-session.ts";
 import type { SessionEntry } from "../../../src/core/session-manager.ts";
+import { AssistantMessageComponent } from "../../../src/modes/interactive/components/assistant-message.ts";
+import { ToolCallTranscript } from "../../../src/modes/interactive/components/tool-call-transcript.ts";
 import type { ToolExecutionComponent } from "../../../src/modes/interactive/components/tool-execution.ts";
 import { InteractiveMode } from "../../../src/modes/interactive/interactive-mode.ts";
 import { initTheme } from "../../../src/modes/interactive/theme/theme.ts";
@@ -35,7 +37,7 @@ type RenderSessionItems = (
 
 type RenderSessionContextThis = {
 	pendingTools: Map<string, ToolExecutionComponent>;
-	chatContainer: Container;
+	chatContainer: ToolCallTranscript;
 	footer: { invalidate(): void };
 	programStatus: { handleEvent(): void };
 	ui: TUI;
@@ -47,7 +49,7 @@ type RenderSessionContextThis = {
 	sessionManager: { getCwd(): string; getEntries(): SessionEntry[] };
 	session: { retryAttempt: number; modelRegistry: { find(provider: string, modelId: string): undefined } };
 	toolOutputExpanded: boolean;
-	shouldGroupToolCalls(): boolean;
+	createAssistantComponent(): AssistantMessageComponent;
 	getToolCallsExpanded(): boolean;
 	createToolExecution(name: string, id: string, args: ToolCall["arguments"]): ToolExecutionComponent;
 	isInitialized: boolean;
@@ -67,7 +69,7 @@ type RenderSessionEntries = (
 type HandleEvent = (this: RenderSessionContextThis, event: AgentSessionEvent) => Promise<void>;
 
 function createFakeInteractiveModeThis(): RenderSessionContextThis {
-	const chatContainer = new Container();
+	const chatContainer = new ToolCallTranscript({ grouped: () => false, expanded: () => false, outputPad: () => 1 });
 	return {
 		pendingTools: new Map<string, ToolExecutionComponent>(),
 		chatContainer,
@@ -82,7 +84,7 @@ function createFakeInteractiveModeThis(): RenderSessionContextThis {
 		sessionManager: { getCwd: () => process.cwd(), getEntries: () => [] },
 		session: { retryAttempt: 0, modelRegistry: { find: () => undefined } },
 		toolOutputExpanded: false,
-		shouldGroupToolCalls: () => false,
+		createAssistantComponent: () => new AssistantMessageComponent(),
 		getToolCallsExpanded: () => false,
 		createToolExecution: Reflect.get(InteractiveMode.prototype, "createToolExecution"),
 		isInitialized: true,
@@ -143,7 +145,7 @@ function createSessionEntries(messages: AgentMessage[]): SessionEntry[] {
 	});
 }
 
-function renderChat(container: Container): string {
+function renderChat(container: ToolCallTranscript): string {
 	return stripAnsi(container.render(120).join("\n"));
 }
 
