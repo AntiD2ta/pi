@@ -1,4 +1,3 @@
-import type { ToolCall } from "@earendil-works/pi-ai";
 import { Container, MouseRegion, Spacer, Text, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { formatToolDuration } from "../../../core/tools/render-utils.ts";
 import { theme } from "../theme/theme.ts";
@@ -23,10 +22,7 @@ const TOOL_ACTIVITIES = new Map<string, ToolActivity>([
 
 /** A consecutive run of tool calls, with a clickable summary above its existing cards. */
 export class ToolExecutionGroup extends Container {
-	private calls = new Map<string, ToolExecutionComponent>();
-	private onlyTool?: string;
-	private preceding?: ToolExecutionGroup;
-	private following?: ToolExecutionGroup;
+	private calls: readonly ToolExecutionComponent[] = [];
 	private activities = new Set<ToolActivity>();
 	private details = new Container();
 	private label: Text;
@@ -49,34 +45,14 @@ export class ToolExecutionGroup extends Container {
 		if (expanded) this.addChild(this.details);
 	}
 
-	addCall(call: ToolCall, createTool: (call: ToolCall) => ToolExecutionComponent): void {
-		if (this.calls.has(call.id)) return;
-		const tool = createTool(call);
-		if (this.calls.size === 0) this.onlyTool = call.name;
-		else if (this.onlyTool !== call.name) this.onlyTool = undefined;
-		this.calls.set(call.id, tool);
-		this.activities.add(TOOL_ACTIVITIES.get(call.name) ?? GENERIC_ACTIVITY);
+	setCalls(calls: readonly ToolExecutionComponent[]): void {
+		if (this.calls.length === calls.length && this.calls.every((call, i) => call === calls[i])) return;
+		this.calls = calls;
+		this.activities.clear();
+		for (const call of calls) this.activities.add(TOOL_ACTIVITIES.get(call.getToolName()) ?? GENERIC_ACTIVITY);
 	}
 
-	/** Join these rows only while both groups still contain the same single tool. */
-	setPrecedingGroup(preceding: ToolExecutionGroup | undefined): void {
-		if (this.preceding === preceding) return;
-		if (this.preceding?.following === this) this.preceding.following = undefined;
-		this.preceding = preceding;
-		if (preceding) preceding.following = this;
-	}
-
-	getCalls(): Iterable<ToolExecutionComponent> {
-		return this.calls.values();
-	}
-
-	/** The bulk shortcut changes card output as well as group visibility. */
-	setExpanded(expanded: boolean): void {
-		for (const tool of this.calls.values()) tool.setExpanded(expanded);
-		this.setOpen(expanded);
-	}
-
-	private setOpen(expanded: boolean): void {
+	setOpen(expanded: boolean): void {
 		if (expanded === this.expanded) return;
 		this.expanded = expanded;
 		if (expanded) this.addChild(this.details);
@@ -87,30 +63,28 @@ export class ToolExecutionGroup extends Container {
 	}
 
 	setOutputPad(padding: number): void {
+		if (this.padding === padding) return;
 		this.padding = padding;
 		this.label.setPaddingX(padding);
-		for (const tool of this.calls.values()) tool.setOutputPad(padding);
-	}
-
-	override invalidate(): void {
-		this.label.invalidate();
-		for (const tool of this.calls.values()) tool.invalidate();
 	}
 
 	override render(width: number): string[] {
-		if (this.joinsPrecedingGroup()) return [];
 		if (this.expanded) this.details.clear();
-		let count = 0;
+		const count = this.calls.length;
 		let finished = 0;
+		let incomplete = 0;
 		let failed = 0;
 		let duration = 0;
 		let timed = 0;
 		let tokens = 0;
-		for (const tool of this.visibleCalls()) {
-			count++;
+		for (const tool of this.calls) {
 			if (this.expanded) this.details.addChild(tool);
 			const summary = tool.getSummary();
 			if (!summary) continue;
+			if (summary.kind === "incomplete") {
+				incomplete++;
+				continue;
+			}
 			finished++;
 			if (summary.isError) failed++;
 			if (summary.durationMs !== undefined) {
@@ -119,12 +93,13 @@ export class ToolExecutionGroup extends Container {
 			}
 			tokens += summary.resultTokens;
 		}
-		const pending = count - finished;
+		const pending = count - finished - incomplete;
 		const callCount = theme.fg("muted", `${count} call${count === 1 ? "" : "s"}`);
 		const failures = failed || !pending ? theme.fg(failed ? "error" : "muted", `${failed} failed`) : "";
 		const progress = pending ? theme.fg("muted", `${pending} pending`) : "";
 		const separator = " · ";
-		const facts = [callCount, failures, progress].filter(Boolean);
+		const skipped = incomplete ? theme.fg("muted", `${incomplete} incomplete`) : "";
+		const facts = [callCount, failures, progress, skipped].filter(Boolean);
 		const contentWidth = Math.max(1, width - 2 * this.padding);
 		const titleWidth = contentWidth - visibleWidth(facts.join(separator)) - separator.length;
 		const marker = this.expanded ? "▾" : "▸";
@@ -134,7 +109,7 @@ export class ToolExecutionGroup extends Container {
 			showActivity ? truncateToWidth(`${marker} ${this.getActivityLabel(pending > 0)}`, titleWidth) : marker,
 		);
 		// If the title has no room, show failures before other stats.
-		const fields = !showActivity && failed ? [failures, callCount, progress].filter(Boolean) : facts;
+		const fields = !showActivity && failed ? [failures, callCount, progress, skipped].filter(Boolean) : facts;
 		if (timed) {
 			const coverage = timed < finished ? ` (${timed}/${finished} timed)` : "";
 			fields.push(theme.fg("muted", `${formatToolDuration(duration)} tool time${coverage}`));
@@ -148,21 +123,6 @@ export class ToolExecutionGroup extends Container {
 		}
 		this.label.setText(label);
 		return super.render(width);
-	}
-
-	private joinsPrecedingGroup(): boolean {
-		return (
-			this.onlyTool !== undefined && this.preceding?.following === this && this.preceding.onlyTool === this.onlyTool
-		);
-	}
-
-	private *visibleCalls(): Iterable<ToolExecutionComponent> {
-		// Keep each group's calls in place: a later call can turn the following group into a mixed group.
-		let group: ToolExecutionGroup | undefined = this;
-		while (group) {
-			yield* group.calls.values();
-			group = group.following?.joinsPrecedingGroup() ? group.following : undefined;
-		}
 	}
 
 	private getActivityLabel(working: boolean): string {

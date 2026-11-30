@@ -1,4 +1,4 @@
-import type { AssistantMessage, ToolCall } from "@earendil-works/pi-ai";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
 import {
 	type Component,
 	Container,
@@ -12,8 +12,6 @@ import {
 import type { MarkdownTransformer } from "../../../core/extensions/types.ts";
 import { getMarkdownTheme, theme } from "../theme/theme.ts";
 import { createMarkdownTransform } from "./markdown-transform.ts";
-import type { ToolExecutionComponent } from "./tool-execution.ts";
-import { ToolExecutionGroup } from "./tool-execution-group.ts";
 
 const OSC133_ZONE_START = "\x1b]133;A\x07";
 const OSC133_ZONE_END = "\x1b]133;B\x07";
@@ -30,16 +28,10 @@ interface MarkdownSlot {
 	codeFenceChrome: MarkdownCodeFenceChrome | undefined;
 }
 
-interface ToolGroupTail {
-	group: ToolExecutionGroup;
-	afterEmptyThinking: boolean;
-}
-
-interface AssistantToolLayout {
-	leadingGroup?: ToolGroupTail;
-	createTool: (call: ToolCall) => ToolExecutionComponent;
-	isExpanded: () => boolean;
-}
+export type AssistantTranscriptPart =
+	| { kind: "call" }
+	| { kind: "content"; component: Component; spacer: boolean }
+	| { kind: "boundary"; emptyThinking: boolean };
 
 /**
  * Component that renders a complete assistant message
@@ -59,9 +51,7 @@ export class AssistantMessageComponent extends Container {
 	private timestamp?: string;
 	private thinkingVisibilityOverrides = new Map<number, boolean>();
 	private markdownSlots: MarkdownSlot[] = [];
-	private toolGroups = new Map<string, ToolExecutionGroup>();
-	private trailingToolGroup?: ToolGroupTail;
-	private toolLayout?: AssistantToolLayout;
+	private transcriptParts: AssistantTranscriptPart[] = [];
 
 	constructor(
 		message?: AssistantMessage,
@@ -73,7 +63,6 @@ export class AssistantMessageComponent extends Container {
 		messageId?: string,
 		timestamp?: string,
 		getCodeFenceChrome: () => MarkdownCodeFenceChrome | undefined = () => undefined,
-		toolLayout?: AssistantToolLayout,
 	) {
 		super();
 
@@ -85,7 +74,6 @@ export class AssistantMessageComponent extends Container {
 		this.messageId = messageId;
 		this.timestamp = timestamp;
 		this.getCodeFenceChrome = getCodeFenceChrome;
-		this.toolLayout = toolLayout;
 
 		// Container for text/thinking content
 		this.contentContainer = new Container();
@@ -118,17 +106,12 @@ export class AssistantMessageComponent extends Container {
 		}
 	}
 
-	getTrailingToolGroup(): ToolGroupTail | undefined {
-		return this.trailingToolGroup;
-	}
-
-	getToolGroups(): Iterable<ToolExecutionGroup> {
-		return this.toolGroups.values();
+	getToolTranscriptParts(): readonly AssistantTranscriptPart[] | undefined {
+		return this.hasToolCalls ? this.transcriptParts : undefined;
 	}
 
 	setOutputPad(padding: number): void {
 		this.outputPad = padding;
-		for (const group of this.toolGroups.values()) group.setOutputPad(padding);
 		// Markdown takes its padding at construction.
 		this.markdownSlots = [];
 		if (this.lastMessage) {
@@ -153,6 +136,7 @@ export class AssistantMessageComponent extends Container {
 
 		// Clear content container
 		this.contentContainer.clear();
+		this.transcriptParts = [];
 		const previousSlots = this.markdownSlots;
 		this.markdownSlots = [];
 		const codeFenceChrome = this.getCodeFenceChrome();
@@ -169,6 +153,7 @@ export class AssistantMessageComponent extends Container {
 		// by more visible content, while hidden thinking runs without a label contribute nothing.
 		let needsSpacer = true;
 		const addVisibleChild = (child: Component) => {
+			this.transcriptParts.push({ kind: "content", component: child, spacer: needsSpacer });
 			if (needsSpacer) {
 				this.contentContainer.addChild(new Spacer(1));
 				needsSpacer = false;
@@ -178,29 +163,11 @@ export class AssistantMessageComponent extends Container {
 
 		// Render content in order
 		let thinkingRunIndex = 0;
-		const leading = this.toolLayout?.leadingGroup;
-		let toolGroup = leading?.afterEmptyThinking ? undefined : leading?.group;
-		let beforeEmptyThinking = leading?.afterEmptyThinking ? leading.group : undefined;
 		for (let i = 0; i < message.content.length; i++) {
 			const content = message.content[i];
-			if (content.type === "toolCall" && this.toolLayout) {
-				if (!toolGroup) {
-					toolGroup =
-						this.toolGroups.get(content.id) ??
-						new ToolExecutionGroup(this.toolLayout.isExpanded(), this.outputPad);
-					this.toolGroups.set(content.id, toolGroup);
-					// Do not bridge a marker until the final assistant message establishes that it was empty.
-					toolGroup.setPrecedingGroup(isStreaming ? undefined : beforeEmptyThinking);
-					beforeEmptyThinking = undefined;
-					this.contentContainer.addChild(toolGroup);
-				}
-				toolGroup.addCall(content, this.toolLayout.createTool);
-				needsSpacer = true;
+			if (content.type === "toolCall") {
+				this.transcriptParts.push({ kind: "call" });
 				continue;
-			}
-			if (content.type !== "thinking") {
-				toolGroup = undefined;
-				beforeEmptyThinking = undefined;
 			}
 			if (content.type === "text" && content.text.trim()) {
 				// Assistant text messages with no background - trim the text
@@ -239,10 +206,8 @@ export class AssistantMessageComponent extends Container {
 				}
 				i--;
 
-				beforeEmptyThinking =
-					!hasRedactedThinking && thinkingBlocks.length === 0 ? (toolGroup ?? beforeEmptyThinking) : undefined;
-				toolGroup = undefined;
 				if (thinkingBlocks.length === 0) {
+					this.transcriptParts.push({ kind: "boundary", emptyThinking: !isStreaming && !hasRedactedThinking });
 					continue;
 				}
 
@@ -250,6 +215,7 @@ export class AssistantMessageComponent extends Container {
 				const hidden = this.thinkingVisibilityOverrides.get(runIndex) ?? this.hideThinkingBlock;
 				// A hidden run with an empty label renders nothing, including no spacing.
 				if (hidden && !this.hiddenThinkingLabel.trim()) {
+					this.transcriptParts.push({ kind: "boundary", emptyThinking: false });
 					continue;
 				}
 				const thinking = thinkingBlocks.join("\n\n");
@@ -291,12 +257,12 @@ export class AssistantMessageComponent extends Container {
 				// Add spacing only when another visible assistant content block follows.
 				// This avoids a superfluous blank line before separately-rendered tool execution blocks.
 				needsSpacer = true;
+			} else {
+				this.transcriptParts.push({ kind: "boundary", emptyThinking: false });
 			}
 		}
 
-		const tail = toolGroup ?? beforeEmptyThinking;
-		this.trailingToolGroup =
-			message.stopReason === "toolUse" && tail ? { group: tail, afterEmptyThinking: !toolGroup } : undefined;
+		if (message.stopReason !== "toolUse") this.transcriptParts.push({ kind: "boundary", emptyThinking: false });
 
 		// Check if incomplete/failed - show after partial content.
 		// For aborted/error tool calls, tool execution components show the error.
@@ -304,10 +270,8 @@ export class AssistantMessageComponent extends Container {
 		const hasToolCalls = message.content.some((c) => c.type === "toolCall");
 		this.hasToolCalls = hasToolCalls;
 		if (message.stopReason === "length") {
-			this.contentContainer.addChild(new Spacer(1));
-			this.contentContainer.addChild(
-				new Text(theme.fg("error", "Response was truncated before completion."), this.outputPad, 0),
-			);
+			needsSpacer = true;
+			addVisibleChild(new Text(theme.fg("error", "Response was truncated before completion."), this.outputPad, 0));
 		} else if (!hasToolCalls) {
 			if (message.stopReason === "aborted") {
 				const abortMessage =

@@ -37,11 +37,9 @@ export interface ToolExecutionOptions {
 	outputPad?: number;
 }
 
-interface ToolExecutionSummary {
-	isError: boolean;
-	durationMs?: number;
-	resultTokens: number;
-}
+type ToolExecutionSummary =
+	| { kind: "incomplete" }
+	| { kind: "result"; isError: boolean; durationMs?: number; resultTokens: number };
 
 export class ToolExecutionComponent extends Container {
 	private contentBox: Box;
@@ -186,10 +184,12 @@ export class ToolExecutionComponent extends Container {
 		});
 	}
 
-	/** Final result stats for the transcript summary; partial outputs are not counted. */
+	/** Settled state for the transcript summary; partial output is not counted. */
 	getSummary(): ToolExecutionSummary | undefined {
+		if (this.summary) return this.summary;
 		if (this.isPartial || !this.result) return undefined;
-		this.summary ??= {
+		this.summary = {
+			kind: "result",
 			isError: this.result.isError,
 			durationMs: this.result.durationMs,
 			resultTokens: estimateTextAndImageContentTokens(this.result.content),
@@ -199,6 +199,10 @@ export class ToolExecutionComponent extends Container {
 
 	getToolName(): string {
 		return this.toolName;
+	}
+
+	getToolCallId(): string {
+		return this.toolCallId;
 	}
 
 	/** Replace the display definition without changing this row's execution or result state. */
@@ -232,7 +236,13 @@ export class ToolExecutionComponent extends Container {
 		this.ui.requestRender();
 	}
 
+	/** Settle a row without inventing a result or changing its saved record. */
+	markIncomplete(): void {
+		this.summary = { kind: "incomplete" };
+	}
+
 	markExecutionStarted(): void {
+		this.summary = undefined;
 		this.executionStarted = true;
 		this.updateDisplay();
 		this.ui.requestRender();
@@ -254,7 +264,8 @@ export class ToolExecutionComponent extends Container {
 		},
 		isPartial = false,
 	): void {
-		this.result = result;
+		// Live results from untyped JS tools may omit content.
+		this.result = result.content == null ? { ...result, content: [] } : result;
 		this.summary = undefined;
 		this.isPartial = isPartial;
 		this.updateDisplay();
@@ -377,7 +388,7 @@ export class ToolExecutionComponent extends Container {
 				} else {
 					try {
 						result = resultRenderer(
-							{ content: this.result.content as any, details: this.result.details },
+							{ content: this.result.content, details: this.result.details },
 							{ expanded: this.expanded, isPartial: this.isPartial },
 							theme,
 							this.getRenderContext(this.resultRendererComponent),
