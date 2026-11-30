@@ -68,7 +68,7 @@ export class ToolExecutionGroup extends Container {
 		this.label.setPaddingX(padding);
 	}
 
-	override render(width: number): string[] {
+	override render(width: number): readonly string[] {
 		if (this.expanded) this.details.clear();
 		const count = this.calls.length;
 		let finished = 0;

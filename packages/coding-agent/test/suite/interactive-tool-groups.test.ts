@@ -297,12 +297,16 @@ describe("InteractiveMode tool groups", () => {
 				]);
 				abort = () => harness.session.agent.abort();
 				await harness.session.prompt("Start probes");
-				expect(harness.eventsOfType("tool_execution_end").map((event) => event.toolName)).toEqual(["slow_probe"]);
+				expect(harness.eventsOfType("tool_execution_end").map((event) => event.toolName)).toEqual([
+					"slow_probe",
+					"probe",
+				]);
 			},
 		);
 		for (const screen of [live, replay]) {
 			const summary = screen.split("\n").find((line) => line.includes("· 2 calls"));
-			expect(summary).toContain("1 incomplete");
+			// Since #9986 the abort answers the skipped call with an "Operation aborted" error result.
+			expect(summary).toContain("1 failed");
 			expect(summary).not.toContain("pending");
 		}
 	});

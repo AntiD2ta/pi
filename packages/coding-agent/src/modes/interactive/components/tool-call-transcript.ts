@@ -71,7 +71,7 @@ export class ToolCallTranscript extends Container {
 		return this.options.grouped() ? this.groupedView.handleMouse(event) : super.handleMouse(event);
 	}
 
-	override render(width: number): string[] {
+	override render(width: number): readonly string[] {
 		if (!this.options.grouped()) return super.render(width);
 		this.groupedView.clear();
 		const cursors = new Map<AssistantMessageComponent, PartCursor>();
