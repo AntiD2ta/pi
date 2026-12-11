@@ -152,7 +152,7 @@ export const TUI_KEYBINDINGS = {
 		description: "Delete character backward",
 	},
 	"tui.editor.deleteCharForward": {
-		defaultKeys: ["delete", "ctrl+d", "shift+delete"],
+		defaultKeys: ["delete", "shift+delete", "ctrl+d"],
 		description: "Delete character forward",
 	},
 	"tui.editor.deleteWordBackward": {

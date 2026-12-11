@@ -70,6 +70,7 @@ Pi's tools and extensions run with the permissions of the Pi process. Project tr
 - [Shell aliases](shell-aliases.md)
 - [Skills](skills.md)
 - [Slash commands](slash-commands.md)
+- [Subscriptions](subscriptions.md)
 - [Terminal setup](terminal-setup.md)
 - [Termux](termux.md)
 - [Themes](themes.md)

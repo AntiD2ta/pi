@@ -710,6 +710,16 @@ export class SettingsManager {
 		return this.settings.promptHistory?.enabled ?? SETTINGS_DEFAULTS.promptHistory.enabled;
 	}
 
+	getRadiusIntroShown(): boolean {
+		return this.settings.radiusIntroShown === true;
+	}
+
+	setRadiusIntroShown(): void {
+		this.globalSettings.radiusIntroShown = true;
+		this.markModified("radiusIntroShown");
+		this.save();
+	}
+
 	getExtensionChangelogVersion(key: string): string | undefined {
 		return this.settings.extensionChangelogVersions?.[key];
 	}
