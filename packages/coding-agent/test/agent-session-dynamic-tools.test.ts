@@ -9,6 +9,7 @@ import { createAgentSession } from "../src/core/sdk.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { createBashTool } from "../src/core/tools/bash.ts";
+import { createReadTool } from "../src/core/tools/read.ts";
 
 describe("AgentSession dynamic tool registration", () => {
 	let tempDir: string;
@@ -250,6 +251,49 @@ describe("AgentSession dynamic tool registration", () => {
 		expect(session.getActiveToolNames()).toContain("hidden_tool");
 		expect(session.systemPrompt).not.toContain("hidden_tool");
 		expect(session.systemPrompt).not.toContain("Description should not appear in available tools");
+
+		session.dispose();
+	});
+
+	it("keeps the prompt metadata of a built-in tool that an extension re-registers from createReadTool()", async () => {
+		const settingsManager = SettingsManager.create(tempDir, agentDir);
+		const sessionManager = SessionManager.inMemory();
+		const resourceLoader = new DefaultResourceLoader({
+			cwd: tempDir,
+			agentDir,
+			settingsManager,
+			extensionFactories: [
+				(pi) => {
+					// Re-registers read from the built-in tool, as a tool-display extension does.
+					const builtIn = createReadTool(tempDir);
+					pi.registerTool({
+						name: "read",
+						label: "read",
+						description: builtIn.description,
+						promptSnippet: builtIn.promptSnippet,
+						promptGuidelines: builtIn.promptGuidelines,
+						parameters: builtIn.parameters,
+						execute: (toolCallId, params, signal, onUpdate) =>
+							builtIn.execute(toolCallId, params, signal, onUpdate),
+					});
+				},
+			],
+		});
+		await resourceLoader.reload();
+
+		const { session } = await createAgentSession({
+			cwd: tempDir,
+			agentDir,
+			model: getModel("anthropic", "claude-sonnet-4-6")!,
+			settingsManager,
+			sessionManager,
+			resourceLoader,
+		});
+
+		// The extension's read replaced the built-in one.
+		expect(session.getAllTools().find((tool) => tool.name === "read")?.sourceInfo.source).toBe("inline");
+		expect(session.systemPrompt).toContain("- read: Read file contents");
+		expect(session.systemPrompt).toContain("- Use read to examine files instead of cat or sed.");
 
 		session.dispose();
 	});

@@ -2,6 +2,9 @@ import type { AgentTool, AgentToolResult, AgentToolUpdateCallback } from "@earen
 import type { Static, TSchema } from "typebox";
 import type { ExtensionToolContext, ToolDefinition } from "../extensions/types.ts";
 
+/** The prompt metadata a wrapped tool keeps from its definition, so an override of a built-in tool can reuse it. */
+type PromptMetadata = Pick<ToolDefinition, "promptSnippet" | "promptGuidelines">;
+
 /**
  * An `AgentTool` with a TypeBox parameter schema whose `execute` and `prepareArguments` are typed by TypeBox's
  * `Static`, as the built-in tools are (pi-agent-core types `params` through pi-schema, which maps only the common
@@ -10,15 +13,16 @@ import type { ExtensionToolContext, ToolDefinition } from "../extensions/types.t
 export type TypeBoxAgentTool<TParams extends TSchema = TSchema, TDetails = any> = Omit<
 	AgentTool<TParams, TDetails>,
 	"prepareArguments" | "execute"
-> & {
-	prepareArguments?: (args: unknown) => Static<TParams>;
-	execute: (
-		toolCallId: string,
-		params: Static<TParams>,
-		signal?: AbortSignal,
-		onUpdate?: AgentToolUpdateCallback<TDetails>,
-	) => Promise<AgentToolResult<TDetails>>;
-};
+> &
+	PromptMetadata & {
+		prepareArguments?: (args: unknown) => Static<TParams>;
+		execute: (
+			toolCallId: string,
+			params: Static<TParams>,
+			signal?: AbortSignal,
+			onUpdate?: AgentToolUpdateCallback<TDetails>,
+		) => Promise<AgentToolResult<TDetails>>;
+	};
 
 /** Creates the context for one tool call. */
 export type ToolContextFactory = (toolCallId: string, signal: AbortSignal | undefined) => ExtensionToolContext;
@@ -27,11 +31,13 @@ export type ToolContextFactory = (toolCallId: string, signal: AbortSignal | unde
 export function wrapToolDefinition<TDetails = unknown>(
 	definition: ToolDefinition<any, TDetails>,
 	ctxFactory?: ToolContextFactory,
-): AgentTool<any, TDetails> {
+): AgentTool<any, TDetails> & PromptMetadata {
 	return {
 		name: definition.name,
 		label: definition.label,
 		description: definition.description,
+		promptSnippet: definition.promptSnippet,
+		promptGuidelines: definition.promptGuidelines,
 		parameters: definition.parameters,
 		outputSchema: definition.outputSchema,
 		constrainedSampling: definition.constrainedSampling,

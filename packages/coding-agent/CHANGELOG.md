@@ -6,6 +6,10 @@
 
 - Added a fullscreen tool call display setting that can collapse consecutive calls into a summary with an activity label, failures, execution time, and estimated result tokens.
 
+### Fixed
+
+- Fixed tools created with `createReadTool()`, `createEditTool()`, `createWriteTool()`, `createGrepTool()`, `createFindTool()` and `createLsTool()` missing their prompt snippet and any declared guidelines, so an extension that re-registered a built-in tool from one of them lost the tool's `<tools>` entry and `<rules>` guidelines in the system prompt.
+
 ## [1.9.1] - 2026-12-10
 
 ### New Features
