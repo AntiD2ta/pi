@@ -271,8 +271,5 @@ export function createCodemodeToolDefinition(
 
 /** Create the codemode tool as an AgentTool. The script can call whatever tools the agent loop provides. */
 export function createCodemodeTool(options: CodemodeToolOptions = {}): TypeBoxAgentTool<typeof codemodeSchema> {
-	const definition = createCodemodeToolDefinition(options);
-	const tool = wrapToolDefinition(definition);
-	Object.assign(tool, { promptSnippet: definition.promptSnippet, promptGuidelines: definition.promptGuidelines });
-	return tool;
+	return wrapToolDefinition(createCodemodeToolDefinition(options));
 }
