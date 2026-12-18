@@ -22,3 +22,4 @@ Changes carried by this fork until they are available upstream.
 - Reset cached tool renderer components when a row switches renderers. [#20](https://github.com/AntiD2ta/pi/pull/20)
 - Add collapsible tool call groups and activity summaries in fullscreen. [#22](https://github.com/AntiD2ta/pi/pull/22)
 - Keep prompt snippets and guidelines on wrapped built-in tools. [#23](https://github.com/AntiD2ta/pi/pull/23)
+- Let extension commands call registered read-only MCP tools without a model turn. [#24](https://github.com/AntiD2ta/pi/pull/24)
