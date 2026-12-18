@@ -15,12 +15,16 @@ export interface McpTransportSendOptions {
 	signal?: AbortSignal;
 	/** HTTP headers for this message (`Mcp-Param-*` of MCP 2026-07-28), for transports with `sendsHeaders`. */
 	headers?: Record<string, string>;
+	/** For a single-send request, call exactly once at dispatch; a throw forbids sending. Do not retry. */
+	consumePermit?: () => undefined;
 }
 
 export interface McpTransport {
 	start(): Promise<void>;
 	send(message: JsonRpcMessage, options?: McpTransportSendOptions): Promise<void>;
 	close(): Promise<void>;
+	/** This transport enforces {@link McpTransportSendOptions.consumePermit} and does not replay the request. */
+	readonly supportsSingleSend?: boolean;
 	onMessage(listener: McpTransportMessageListener): () => void;
 	onError(listener: McpTransportErrorListener): () => void;
 	onClose(listener: McpTransportCloseListener): () => void;

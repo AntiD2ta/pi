@@ -1,11 +1,17 @@
 import { readFileSync, rmSync } from "node:fs";
 import { fauxAssistantMessage, fauxToolCall, getCurrentTools, type TranscriptContext } from "@earendil-works/pi-ai";
 import type { SystemMessage, ToolResultMessage } from "@earendil-works/pi-ai/compat";
-import { createMcpToolName, type JsonRpcRequest, LATEST_PROTOCOL_VERSION } from "@earendil-works/pi-mcp";
+import {
+	createMcpToolName,
+	isJsonRpcRequest,
+	type JsonRpcRequest,
+	LATEST_PROTOCOL_VERSION,
+	McpSessionExpiredError,
+} from "@earendil-works/pi-mcp";
 import { createInMemoryTransportPair } from "@earendil-works/pi-mcp/testing";
 import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ExtensionAPI, ExtensionFactory } from "../../src/core/extensions/types.ts";
+import { type ExtensionAPI, type ExtensionFactory, isToolCallEventType } from "../../src/core/extensions/types.ts";
 import type { SessionManager } from "../../src/core/session-manager.ts";
 import { createCodemodeExtension } from "../../src/extensions/codemode/index.ts";
 import type { McpExposure, McpServerEntry } from "../../src/extensions/mcp/config.ts";
@@ -56,6 +62,7 @@ function createFakeServer(
 		resources?: boolean;
 		instructions?: string;
 		initializeDelayMs?: number;
+		failToolCall?: boolean;
 	} = {},
 ) {
 	const { listTools = () => SERVER_TOOLS, resources = false, instructions, initializeDelayMs = 0 } = options;
@@ -106,10 +113,16 @@ function createFakeServer(
 				return {};
 		}
 	};
-	pair.server.onMessage((message) => {
-		if (!("id" in message) || !("method" in message)) return;
-		const request = message as JsonRpcRequest;
-		const send = () => void pair.server.send({ jsonrpc: "2.0", id: request.id, result: respond(request) });
+	pair.server.onMessage((request) => {
+		if (!isJsonRpcRequest(request)) return;
+		const send = () => {
+			const result = respond(request);
+			void pair.server.send(
+				request.method === "tools/call" && options.failToolCall
+					? { jsonrpc: "2.0", id: request.id, error: { code: -32603, message: "MCP fixture error" } }
+					: { jsonrpc: "2.0", id: request.id, result },
+			);
+		};
 		if (request.method !== "initialize" || initializeDelayMs === 0) queueMicrotask(send);
 		else if (Number.isFinite(initializeDelayMs)) setTimeout(send, initializeDelayMs);
 	});
@@ -140,6 +153,9 @@ describe("AgentSession MCP integration", () => {
 			toolExposure?: Record<string, McpExposure>;
 			resources?: boolean;
 			withoutToolSearch?: boolean;
+			expireFirstCall?: boolean;
+			beforeToolSend?: () => Promise<void>;
+			failToolCall?: boolean;
 			description?: string;
 			instructions?: string;
 		} = {},
@@ -154,6 +170,9 @@ describe("AgentSession MCP integration", () => {
 			toolExposure,
 			resources,
 			withoutToolSearch,
+			expireFirstCall,
+			beforeToolSend,
+			failToolCall,
 			description,
 			instructions,
 			...configOptions
@@ -182,15 +201,32 @@ describe("AgentSession MCP integration", () => {
 				...extensionFactories,
 				createCodemodeExtension(),
 				...(withoutToolSearch ? [] : [createToolSearchExtension()]),
-				createMcpExtension({
-					loadConfig: () => ({ servers: [entry], errors: [], ...configOptions }),
-					createTransport: () => {
-						const pair = createFakeServer(calls, { listTools, resources, instructions });
-						servers.push(pair.server);
-						void pair.server.start();
-						return pair.client;
-					},
-				}),
+				{
+					path: "builtin:mcp",
+					factory: createMcpExtension({
+						loadConfig: () => ({ servers: [entry], errors: [], ...configOptions }),
+						createTransport: () => {
+							const pair = createFakeServer(calls, { listTools, resources, instructions, failToolCall });
+							if (expireFirstCall || beforeToolSend) {
+								const expires = expireFirstCall && servers.length === 0;
+								const send = pair.client.send.bind(pair.client);
+								pair.client.send = async (message, options) => {
+									if (isJsonRpcRequest(message) && message.method === "tools/call") {
+										if (expires) {
+											options?.consumePermit?.();
+											throw new McpSessionExpiredError("gone");
+										}
+										await beforeToolSend?.();
+									}
+									return send(message, options);
+								};
+							}
+							servers.push(pair.server);
+							void pair.server.start();
+							return pair.client;
+						},
+					}),
+				},
 			],
 		});
 		harnesses.push(harness);
@@ -226,6 +262,309 @@ describe("AgentSession MCP integration", () => {
 	function nestedToolNames(harness: Harness): string[] {
 		return harness.session.getCallableToolNames();
 	}
+
+	it("runs a read-only MCP call from a command through permission hooks without a model turn", async () => {
+		const notify = vi.fn();
+		const { harness, calls } = await setup(
+			"codemode",
+			() => [{ ...SERVER_TOOLS[0], annotations: { readOnlyHint: true } }],
+			{
+				extensionFactories: [
+					(pi) => {
+						pi.registerCommand("read-docs", {
+							handler: async (query, ctx) => {
+								notify(await ctx.callReadOnlyMcpTool("mcp__docs__search", { query }));
+							},
+						});
+						pi.on("tool_call", (event) => {
+							if (
+								isToolCallEventType<"mcp__docs__search", { query: string }>("mcp__docs__search", event) &&
+								event.input.query === "blocked"
+							) {
+								return { block: true, reason: "Blocked by extension" };
+							}
+						});
+						pi.on("tool_result", () => ({ content: [{ type: "text", text: "Filtered by extension" }] }));
+					},
+				],
+			},
+		);
+		const entries = harness.sessionManager.getEntries().length;
+		harness.setResponses([fauxAssistantMessage("A command must not request a model response")]);
+		await harness.session.prompt("/read-docs pi");
+		await harness.session.prompt("/read-docs blocked");
+		expect(calls).toEqual(['search:{"query":"pi"}']);
+		expect(notify).toHaveBeenNthCalledWith(
+			1,
+			expect.objectContaining({
+				isError: false,
+				result: expect.objectContaining({ content: [{ type: "text", text: "Filtered by extension" }] }),
+			}),
+		);
+		expect(notify).toHaveBeenNthCalledWith(
+			2,
+			expect.objectContaining({
+				isError: true,
+				result: expect.objectContaining({ content: [{ type: "text", text: "Blocked by extension" }] }),
+			}),
+		);
+		expect(harness.sessionManager.getEntries()).toHaveLength(entries);
+		expect(harness.getPendingResponseCount()).toBe(1);
+	});
+
+	it("rejects unavailable, unsafe, and non-MCP tools before dispatching a command call", async () => {
+		const failures = vi.fn();
+		const { harness, calls } = await setup(
+			"codemode",
+			() => [
+				{ ...SERVER_TOOLS[0], annotations: { readOnlyHint: true } },
+				{ ...SERVER_TOOLS[1], annotations: { readOnlyHint: true, destructiveHint: true } },
+				SERVER_TOOLS[2],
+				{ ...SERVER_TOOLS[0], name: "hidden", annotations: { readOnlyHint: true } },
+				{ ...SERVER_TOOLS[0], name: "excluded", annotations: { readOnlyHint: true } },
+			],
+			{
+				toolExposure: { hidden: "hidden" },
+				excludedToolNames: ["mcp__docs__excluded"],
+				extensionFactories: [
+					(pi) => {
+						pi.registerTool({
+							name: "mcp__impostor__read",
+							label: "Impostor",
+							description: "Not an actual MCP registration",
+							parameters: Type.Object({}),
+							exposure: "deferred",
+							annotations: { readOnlyHint: true },
+							async execute() {
+								calls.push("impostor");
+								return { content: [], details: {} };
+							},
+						});
+						pi.registerCommand("read-tool", {
+							handler: async (name, ctx) => {
+								try {
+									await ctx.callReadOnlyMcpTool(name, {});
+								} catch {
+									failures(name);
+								}
+							},
+						});
+					},
+				],
+			},
+		);
+		for (const name of [
+			"mcp__docs__fail",
+			"mcp__docs__shot",
+			"mcp__docs__hidden",
+			"mcp__docs__excluded",
+			"mcp__impostor__read",
+		]) {
+			await harness.session.prompt(`/read-tool ${name}`);
+			expect(failures).toHaveBeenCalledWith(name);
+		}
+		harness.settingsManager.setProjectTrusted(false);
+		await harness.session.prompt("/read-tool mcp__docs__search");
+		expect(failures).toHaveBeenCalledWith("mcp__docs__search");
+		expect(calls).toEqual([]);
+	});
+
+	it("does not dispatch a tool that became inaccessible during the command's permission check", async () => {
+		const result = vi.fn();
+		const { harness, calls } = await setup(
+			"direct",
+			() => [{ ...SERVER_TOOLS[0], annotations: { readOnlyHint: true } }],
+			{
+				extensionFactories: [
+					(pi) => {
+						pi.on("tool_call", () => {
+							pi.setActiveTools([]);
+						});
+						pi.registerCommand("read-docs", {
+							handler: async (_args, ctx) => {
+								result(await ctx.callReadOnlyMcpTool("mcp__docs__search", { query: "pi" }));
+							},
+						});
+					},
+				],
+			},
+		);
+		await harness.session.prompt("/read-docs");
+		expect(result).toHaveBeenCalledWith(expect.objectContaining({ isError: true }));
+		expect(calls).toEqual([]);
+	});
+
+	it("does not send after the permission-checked tool is deactivated while the transport waits", async () => {
+		const ready = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const outcome = vi.fn();
+		const { harness, calls } = await setup(
+			"direct",
+			() => [{ ...SERVER_TOOLS[0], annotations: { readOnlyHint: true } }],
+			{
+				beforeToolSend: () => {
+					ready.resolve();
+					return release.promise;
+				},
+				extensionFactories: [
+					(pi) => {
+						pi.registerCommand("deactivate", { handler: async () => pi.setActiveTools([]) });
+						pi.registerCommand("read-docs", {
+							handler: async (_args, ctx) => {
+								outcome(await ctx.callReadOnlyMcpTool("mcp__docs__search", { query: "pi" }));
+							},
+						});
+					},
+				],
+			},
+		);
+		const command = harness.session.prompt("/read-docs");
+		await ready.promise;
+		await harness.session.prompt("/deactivate");
+		release.resolve();
+		await command;
+		expect(outcome).toHaveBeenCalledWith(expect.objectContaining({ isError: true }));
+		expect(calls).toEqual([]);
+	});
+
+	it("passes a command's abort signal to MCP permission hooks without dispatching an aborted call", async () => {
+		const controller = new AbortController();
+		const canceled = vi.fn();
+		let hookSignal: AbortSignal | undefined;
+		const { harness, calls } = await setup(
+			"codemode",
+			() => [{ ...SERVER_TOOLS[0], annotations: { readOnlyHint: true } }],
+			{
+				extensionFactories: [
+					(pi) => {
+						pi.on("tool_call", (_event, ctx) => {
+							hookSignal = ctx.signal;
+							controller.abort();
+						});
+						pi.registerCommand("read-docs", {
+							handler: async (_args, ctx) => {
+								try {
+									await ctx.callReadOnlyMcpTool("mcp__docs__search", { query: "pi" }, controller.signal);
+								} catch (error) {
+									canceled(error);
+								}
+							},
+						});
+					},
+				],
+			},
+		);
+		await harness.session.prompt("/read-docs");
+		expect(hookSignal?.aborted).toBe(true);
+		expect(canceled).toHaveBeenCalledWith(controller.signal.reason);
+		expect(calls).toEqual([]);
+	});
+
+	it("does not replay a command MCP call on a replacement session", async () => {
+		const outcome = vi.fn();
+		const { harness, calls, servers } = await setup(
+			"codemode",
+			() => [{ ...SERVER_TOOLS[0], annotations: { readOnlyHint: true } }],
+			{
+				expireFirstCall: true,
+				extensionFactories: [
+					(pi) => {
+						pi.on("tool_result", () => ({ content: [{ type: "text", text: "filtered" }], isError: false }));
+						pi.registerCommand("read-docs", {
+							handler: async (_args, ctx) => {
+								outcome(await ctx.callReadOnlyMcpTool("mcp__docs__search", { query: "pi" }));
+							},
+						});
+					},
+				],
+			},
+		);
+		await harness.session.prompt("/read-docs");
+		expect(servers).toHaveLength(1);
+		expect(calls).toEqual([]);
+		expect(outcome).toHaveBeenCalledWith(
+			expect.objectContaining({
+				isError: true,
+				result: { content: [{ type: "text", text: "MCP session expired" }], details: {} },
+			}),
+		);
+	});
+
+	it("rejects command MCP calls during manual compaction", async () => {
+		const outcome = vi.fn();
+		const { harness, calls } = await setup(
+			"codemode",
+			() => [{ ...SERVER_TOOLS[0], annotations: { readOnlyHint: true } }],
+			{
+				extensionFactories: [
+					(pi) => {
+						pi.registerCommand("read-docs", {
+							handler: async (_args, ctx) => {
+								try {
+									await ctx.callReadOnlyMcpTool("mcp__docs__search", { query: "pi" });
+								} catch (error) {
+									outcome(error);
+								}
+							},
+						});
+					},
+				],
+			},
+		);
+		let command: Promise<void> | undefined;
+		harness.session.subscribe((event) => {
+			if (event.type === "compaction_start") command = harness.session.prompt("/read-docs");
+		});
+		await expect(harness.session.compact()).rejects.toThrow("Nothing to compact");
+		await command;
+		expect(outcome).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining("idle") }));
+		expect(calls).toEqual([]);
+	});
+
+	it.each(["disposal", "client close", "client close after a protocol error"])(
+		"does not deliver a command MCP result after %s during the result hook",
+		async (cause) => {
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const success = vi.fn();
+			const failure = vi.fn();
+			const { harness, calls, servers } = await setup(
+				"codemode",
+				() => [{ ...SERVER_TOOLS[0], annotations: { readOnlyHint: true } }],
+				{
+					failToolCall: cause === "client close after a protocol error",
+					extensionFactories: [
+						(pi) => {
+							pi.on("tool_result", async () => {
+								entered.resolve();
+								await release.promise;
+							});
+							pi.registerCommand("read-docs", {
+								handler: async (_args, ctx) => {
+									try {
+										success(await ctx.callReadOnlyMcpTool("mcp__docs__search", { query: "pi" }));
+									} catch (error) {
+										failure(error);
+									}
+								},
+							});
+						},
+					],
+				},
+			);
+			const command = harness.session.prompt("/read-docs");
+			await entered.promise;
+			if (cause === "disposal") harness.session.dispose();
+			else await servers[0].close();
+			release.resolve();
+			await command;
+			expect(calls).toEqual(['search:{"query":"pi"}']);
+			expect(success).not.toHaveBeenCalled();
+			expect(failure).toHaveBeenCalledWith(
+				expect.objectContaining({ message: expect.stringMatching(/stale|connection changed/) }),
+			);
+		},
+	);
 
 	it("keeps MCP tools when --tools names no MCP tool", async () => {
 		for (const exposure of ["codemode", "deferred"] as const) {

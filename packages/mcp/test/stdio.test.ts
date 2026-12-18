@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { McpClient, StdioTransport } from "../src/index.ts";
+import { isJsonRpcResponse, McpClient, StdioTransport } from "../src/index.ts";
 
 const fixture = fileURLToPath(new URL("./fixtures/stdio-server.mjs", import.meta.url));
 const stubborn = fileURLToPath(new URL("./fixtures/stubborn-server.mjs", import.meta.url));
@@ -48,6 +48,35 @@ describe("StdioTransport", () => {
 		expect(transport.stderr).toContain("stdio fixture ready");
 		await client.close();
 		expect(client.connectionState).toBe("closed");
+	});
+
+	it("rejects a revoked single-send permit without writing to stdin", async () => {
+		const transport = new StdioTransport({ command: process.execPath, args: [fixture] });
+		const client = new McpClient({ name: "stdio-test", version: "1.0.0" });
+		await client.connect(transport);
+		const seen: unknown[] = [];
+		transport.onMessage((message) => {
+			if (isJsonRpcResponse(message)) seen.push(message.id);
+		});
+		try {
+			await expect(
+				client.callTool(
+					"echo",
+					{ text: "do not send" },
+					{
+						authorizeSend: () => {
+							throw new Error("revoked");
+						},
+					},
+				),
+			).rejects.toThrow("revoked");
+			expect(await client.callTool("echo", { text: "keep" }, { authorizeSend: () => {} })).toEqual({
+				content: [{ type: "text", text: "keep" }],
+			});
+			expect(seen).toEqual([3]);
+		} finally {
+			await client.close();
+		}
 	});
 
 	it.skipIf(process.platform === "win32")(

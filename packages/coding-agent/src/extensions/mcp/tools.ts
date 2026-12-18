@@ -10,7 +10,7 @@
  * errors (`isError`) are error results for the model, but scripts still resolve to the result.
  */
 
-import type { AgentToolResult } from "@earendil-works/pi-agent-core";
+import type { AgentToolResult, AgentToolUpdateCallback } from "@earendil-works/pi-agent-core";
 import type { ImageContent, JsonValue, TextContent } from "@earendil-works/pi-ai";
 import {
 	type CallToolResult,
@@ -31,7 +31,7 @@ import type {
 	ToolNamespace,
 	ToolRenderers,
 } from "../../core/extensions/types.ts";
-import { READ_MCP_RESOURCE_TOOL } from "../../core/mcp-servers.ts";
+import { mcpCommandExecutors, READ_MCP_RESOURCE_TOOL } from "../../core/mcp-servers.ts";
 import { formatToolCallWithArgs, getTextOutput, replaceTabs } from "../../core/tools/render-utils.ts";
 import { keyHint } from "../../modes/interactive/components/keybinding-hints.ts";
 import { VisualLinePreview } from "../../modes/interactive/components/visual-truncate.ts";
@@ -66,6 +66,10 @@ export function saveToTempFile(data: string | Uint8Array, extension: string): Pr
 
 export interface McpToolCaller {
 	callTool(name: string, args: Record<string, unknown>, options: McpRequestOptions): Promise<CallToolResult>;
+}
+
+export interface McpCommandToolCaller extends McpToolCaller {
+	checkOutcome(isError: boolean): string | undefined;
 }
 
 function textOf(content: readonly (TextContent | ImageContent)[]): string {
@@ -127,6 +131,7 @@ export function createMcpToolDefinition(options: {
 	namespace: ToolNamespace;
 	timeoutMs: number;
 	getClient: () => Promise<McpToolCaller>;
+	pinCommandClient?: (assertRegistration: () => void) => McpCommandToolCaller;
 	/** Whether `read_mcp_resource` can read the server's resources. */
 	readableResources?: () => boolean;
 }): ToolDefinition<TSchema, McpToolDetails> {
@@ -134,7 +139,24 @@ export function createMcpToolDefinition(options: {
 	const title = tool.title ?? tool.annotations?.title;
 	const annotations = toToolAnnotations(tool);
 	const label = `${server}/${tool.name}`;
-	return {
+	const run = async (
+		client: McpToolCaller,
+		params: unknown,
+		signal?: AbortSignal,
+		onUpdate?: AgentToolUpdateCallback<McpToolDetails>,
+	) => {
+		const result = await client.callTool(tool.name, (params ?? {}) as Record<string, unknown>, {
+			signal,
+			timeoutMs: options.timeoutMs,
+			onProgress: (progress) => {
+				const total = progress.total === undefined ? "" : `/${progress.total}`;
+				const text = progress.message ?? `Progress ${progress.progress}${total}`;
+				onUpdate?.({ content: [{ type: "text", text }], details: { server, tool: tool.name } });
+			},
+		});
+		return convertMcpResult(server, tool.name, result, { readableResources: options.readableResources?.() });
+	};
+	const definition: ToolDefinition<TSchema, McpToolDetails> = {
 		name: options.name,
 		label,
 		description: tool.description?.trim() || title || `MCP tool ${tool.name} from server ${server}`,
@@ -147,19 +169,20 @@ export function createMcpToolDefinition(options: {
 		...(annotations ? { annotations } : {}),
 		...createMcpToolRenderers(label),
 		async execute(_toolCallId, params, signal, onUpdate) {
-			const client = await options.getClient();
-			const result = await client.callTool(tool.name, (params ?? {}) as Record<string, unknown>, {
-				signal,
-				timeoutMs: options.timeoutMs,
-				onProgress: (progress) => {
-					const total = progress.total === undefined ? "" : `/${progress.total}`;
-					const text = progress.message ?? `Progress ${progress.progress}${total}`;
-					onUpdate?.({ content: [{ type: "text", text }], details: { server, tool: tool.name } });
-				},
-			});
-			return convertMcpResult(server, tool.name, result, { readableResources: options.readableResources?.() });
+			return run(await options.getClient(), params, signal, onUpdate);
 		},
 	};
+	const pinCommandClient = options.pinCommandClient;
+	if (pinCommandClient) {
+		mcpCommandExecutors.set(definition, (assertRegistration) => {
+			const client = pinCommandClient(assertRegistration);
+			return {
+				checkOutcome: client.checkOutcome,
+				execute: (_toolCallId, params, signal, onUpdate) => run(client, params, signal, onUpdate),
+			};
+		});
+	}
+	return definition;
 }
 
 /** Renderers of calls to an MCP tool, labeled `server/tool`, also used before the tool is registered. */

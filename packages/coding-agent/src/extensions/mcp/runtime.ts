@@ -37,6 +37,7 @@ import {
 	McpOAuthAuthorizationRequiredError,
 	type McpOAuthSettings,
 	type OAuthChallenge,
+	parseWwwAuthenticate,
 } from "@earendil-works/pi-mcp/oauth";
 import { VERSION } from "../../config.ts";
 import { resolveConfigValueOrThrow, resolveHeadersOrThrow } from "../../core/resolve-config-value.ts";
@@ -45,7 +46,7 @@ import type { McpServerEntry } from "./config.ts";
 import type { McpServerLog } from "./log.ts";
 import { createMcpAuthProvider, type McpOAuthCredentialStore } from "./oauth.ts";
 import type { McpResourceServer } from "./resources.ts";
-import type { McpToolCaller } from "./tools.ts";
+import type { McpCommandToolCaller, McpToolCaller } from "./tools.ts";
 
 export { McpSignInCancelledError } from "@earendil-works/pi-mcp/oauth";
 export { McpServerLog } from "./log.ts";
@@ -262,6 +263,58 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 
 	callTool(name: string, args: Record<string, unknown>, options: McpRequestOptions): Promise<CallToolResult> {
 		return this.withClient((client) => client.callTool(name, args, options));
+	}
+
+	/** Bind a command to the current client and offered tool. Do not implicitly connect or replay it. */
+	pinCommandTool(tool: McpTool, assertRegistration: () => void): McpCommandToolCaller {
+		const client = this.client;
+		if (!client) throw new Error("The MCP command tool is no longer connected");
+		const currentClient = () => !this.closed && this.client === client && client.connectionState === "connected";
+		const assertCurrent = () => {
+			assertRegistration();
+			if (!currentClient() || !this.tools.includes(tool)) {
+				throw new Error("The MCP command tool or connection changed");
+			}
+		};
+		assertCurrent();
+		let sent = false;
+		let retired: string | undefined;
+		return {
+			checkOutcome: (isError) => {
+				if (retired !== undefined) {
+					assertRegistration();
+					return retired;
+				}
+				if (sent || !isError) assertCurrent();
+			},
+			callTool: async (_name, args, options) => {
+				assertCurrent();
+				try {
+					return await client.callTool(tool.name, args, {
+						...options,
+						authorizeSend: () => {
+							assertCurrent();
+							sent = true;
+						},
+					});
+				} catch (error) {
+					if (!currentClient()) throw error;
+					if (error instanceof McpSessionExpiredError) {
+						retired = error.message;
+						this.handleClientClose(client, undefined);
+					} else if (this.needsSignIn(error)) {
+						if (this.oauthUrl && error instanceof McpAuthRequiredError) {
+							this.challenge = parseWwwAuthenticate(error.wwwAuthenticate);
+						}
+						retired = signInRequiredMessage(this.entry);
+						void this.dropClient(client);
+						this.markNeedsAuth();
+						throw new Error(retired);
+					}
+					throw error;
+				}
+			},
+		};
 	}
 
 	readResource(uri: string, options: McpRequestOptions): Promise<ReadResourceResult> {

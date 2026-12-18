@@ -48,15 +48,22 @@ export function findGitPaths(cwd: string): GitPaths | null {
 	}
 }
 
+const SYMBOLIC_HEAD_ARGS = ["--no-optional-locks", "symbolic-ref", "--quiet", "HEAD"];
+const HEADS_PREFIX = "refs/heads/";
+
+function branchNameFromRef(stdout: string): string | null {
+	const ref = stdout.trim();
+	return ref.startsWith(HEADS_PREFIX) ? ref.slice(HEADS_PREFIX.length) || null : null;
+}
+
 /** Ask git for the current branch. Returns null on detached HEAD or if git is unavailable. */
 function resolveBranchWithGitSync(repoDir: string): string | null {
-	const result = spawnSync("git", ["--no-optional-locks", "symbolic-ref", "--quiet", "--short", "HEAD"], {
+	const result = spawnSync("git", SYMBOLIC_HEAD_ARGS, {
 		cwd: repoDir,
 		encoding: "utf8",
 		stdio: ["ignore", "pipe", "ignore"],
 	});
-	const branch = result.status === 0 ? result.stdout.trim() : "";
-	return branch || null;
+	return result.status === 0 ? branchNameFromRef(result.stdout) : null;
 }
 
 /** Ask git for the current branch asynchronously. Returns null on detached HEAD or if git is unavailable. */
@@ -64,18 +71,13 @@ function resolveBranchWithGitAsync(repoDir: string): Promise<string | null> {
 	return new Promise((resolvePromise) => {
 		execFile(
 			"git",
-			["--no-optional-locks", "symbolic-ref", "--quiet", "--short", "HEAD"],
+			SYMBOLIC_HEAD_ARGS,
 			{
 				cwd: repoDir,
 				encoding: "utf8",
 			},
 			(error: ExecFileException | null, stdout: string) => {
-				if (error) {
-					resolvePromise(null);
-					return;
-				}
-				const branch = stdout.trim();
-				resolvePromise(branch || null);
+				resolvePromise(error ? null : branchNameFromRef(stdout));
 			},
 		);
 	});

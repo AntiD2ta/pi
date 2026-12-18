@@ -462,6 +462,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 						}
 						return client;
 					},
+					pinCommandClient: (assertRegistration) => connection.pinCommandTool(tool, assertRegistration),
 					readableResources: () => resourceServers().some((current) => current.name === server),
 				});
 				definitions.set(definition.name, definition);

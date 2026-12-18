@@ -25,6 +25,7 @@ import {
 
 const MAX_ERROR_BODY_BYTES = 8 * 1024;
 const ERROR_MESSAGE_BODY_CHARS = 500;
+const SINGLE_SEND_SERVER_REQUEST = "MCP single-send response contained a server request";
 const DEFAULT_RECONNECT_INITIAL_DELAY_MS = 1_000;
 const DEFAULT_RECONNECT_MAX_DELAY_MS = 30_000;
 const DEFAULT_RECONNECT_MAX_RETRIES = 5;
@@ -182,7 +183,7 @@ export class McpAuthRequiredError extends McpHttpError {
 	readonly wwwAuthenticate: string | null;
 
 	constructor(response: Response, body = "") {
-		super(401, "MCP server requires authentication", body);
+		super(response.status, "MCP server requires authentication", body);
 		this.name = "McpAuthRequiredError";
 		this.wwwAuthenticate = response.headers.get("www-authenticate");
 	}
@@ -271,6 +272,7 @@ interface StreamCursor {
 
 export class StreamableHttpTransport extends TransportEvents implements McpTransport {
 	readonly sendsHeaders = true;
+	readonly supportsSingleSend = true;
 	readonly url: URL;
 	readonly options: Readonly<StreamableHttpTransportOptions>;
 	private fetch: McpFetch;
@@ -315,7 +317,10 @@ export class StreamableHttpTransport extends TransportEvents implements McpTrans
 		if (this.stateless) this.sessionIdValue = undefined;
 	}
 
-	async send(message: JsonRpcMessage, { signal, headers }: McpTransportSendOptions = {}): Promise<void> {
+	async send(
+		message: JsonRpcMessage,
+		{ signal, headers, consumePermit }: McpTransportSendOptions = {},
+	): Promise<void> {
 		if (!this.started || this.closed) throw new McpConnectionClosedError();
 		const statelessRequest = this.stateless && isJsonRpcRequest(message);
 		// Aborting the request's response stream already cancelled it.
@@ -329,11 +334,16 @@ export class StreamableHttpTransport extends TransportEvents implements McpTrans
 					...(statelessRequest ? { ...headers, ...standardRequestHeaders(message.method, message.params) } : {}),
 				},
 				body: JSON.stringify(message),
-				// Closing the connection cancels a stateless request, also before its response arrives.
-				...(statelessRequest && signal ? { signal } : {}),
+				// Single sends also cancel locally rather than sending a cancellation notification.
+				...((statelessRequest || consumePermit) && signal ? { signal } : {}),
 			},
 			signal,
+			consumePermit,
 		);
+		if (consumePermit && needsAuthorization(response)) {
+			const body = (await readBodyText(response, MAX_ERROR_BODY_BYTES).catch(() => ({ text: "" }))).text;
+			throw new McpAuthRequiredError(response, body);
+		}
 		if (statelessRequest && response.status >= 400 && response.status < 500 && response.status !== 401) {
 			const body = (await readBodyText(response, MAX_ERROR_BODY_BYTES).catch(() => ({ text: "" }))).text;
 			const error = jsonRpcErrorIn(body);
@@ -360,11 +370,13 @@ export class StreamableHttpTransport extends TransportEvents implements McpTrans
 			const { text, truncated } = await readBodyText(response, maxBytes);
 			if (truncated) throw new Error(`MCP JSON response exceeds ${maxBytes} bytes`);
 			const body: unknown = JSON.parse(text);
-			for (const item of Array.isArray(body) ? body : [body]) this.emitMessage(parseJsonRpcMessage(item));
+			const messages = Array.isArray(body) ? body : [body];
+			if (consumePermit && messages.some(isJsonRpcRequest)) throw new Error(SINGLE_SEND_SERVER_REQUEST);
+			for (const item of messages) this.emitMessage(parseJsonRpcMessage(item));
 			return;
 		}
 		if (type === "text/event-stream" && response.body) {
-			void this.consumeResponseStream(response.body, message.id, signal);
+			void this.consumeResponseStream(response.body, message.id, signal, !consumePermit);
 			return;
 		}
 		await discard(response);
@@ -403,19 +415,30 @@ export class StreamableHttpTransport extends TransportEvents implements McpTrans
 		method: "GET" | "POST",
 		init: { headers: Record<string, string>; body?: string; signal?: AbortSignal },
 		signal?: AbortSignal,
+		consumePermit?: McpTransportSendOptions["consumePermit"],
 	): Promise<Response> {
 		const onUnauthorized = this.options.authProvider?.onUnauthorized?.bind(this.options.authProvider);
 		const fetchSignal = init.signal ? AbortSignal.any([this.controller.signal, init.signal]) : this.controller.signal;
 		for (let attempt = 0; ; attempt++) {
 			const { headers, token } = await this.headers(init.headers);
+			const request: RequestInit & { duplex?: "half" } = { method, headers, body: init.body, signal: fetchSignal };
+			if (consumePermit) {
+				// Fetch can replay a buffered POST on HTTP 421. A stream has no reusable body source.
+				const bytes = new TextEncoder().encode(init.body);
+				headers.set("content-length", String(bytes.byteLength));
+				request.body = new ReadableStream<Uint8Array>({
+					start(controller) {
+						controller.enqueue(bytes);
+						controller.close();
+					},
+				});
+				request.duplex = "half";
+				request.redirect = "error";
+			}
 			if (signal?.aborted) throw new McpAbortError();
-			const response = await this.fetch(this.url, {
-				method,
-				headers,
-				body: init.body,
-				signal: fetchSignal,
-			});
-			if (attempt > 0 || !onUnauthorized || !needsAuthorization(response)) return response;
+			consumePermit?.();
+			const response = await this.fetch(this.url, request);
+			if (consumePermit || attempt > 0 || !onUnauthorized || !needsAuthorization(response)) return response;
 			try {
 				await onUnauthorized({ response, serverUrl: this.url, fetch: this.fetch, token });
 			} finally {
@@ -493,10 +516,12 @@ export class StreamableHttpTransport extends TransportEvents implements McpTrans
 		body: ReadableStream<Uint8Array>,
 		requestId: JsonRpcId,
 		signal: AbortSignal | undefined,
+		allowResume: boolean,
 	): Promise<void> {
 		const cursor: StreamCursor = { lastEventId: undefined, retryMs: undefined, received: false };
 		let answered = false;
 		const onMessage = (message: JsonRpcMessage) => {
+			if (!allowResume && isJsonRpcRequest(message)) throw new Error(SINGLE_SEND_SERVER_REQUEST);
 			if (isJsonRpcResponse(message) && normalizeOwnRequestId(message.id) === requestId) answered = true;
 		};
 		let stream: ReadableStream<Uint8Array> | undefined = body;
@@ -513,7 +538,7 @@ export class StreamableHttpTransport extends TransportEvents implements McpTrans
 			// An aborted `signal`: the request settled without this stream (timed out, cancelled).
 			if (answered || this.closed || signal?.aborted) return;
 			if (failure !== undefined && !this.isRetryable(failure)) break;
-			if (this.stateless || cursor.lastEventId === undefined || attempt >= this.maxRetries()) break;
+			if (!allowResume || this.stateless || cursor.lastEventId === undefined || attempt >= this.maxRetries()) break;
 			if (cursor.received) attempt = 0;
 			cursor.received = false;
 			if (!(await this.sleep(this.reconnectDelay(attempt++, cursor.retryMs)))) return;

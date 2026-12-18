@@ -13,6 +13,7 @@
  * Modes use this class and add their own I/O layer on top.
  */
 
+import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { basename, dirname } from "node:path";
 import {
@@ -24,6 +25,7 @@ import {
 	type AgentMessage,
 	type AgentState,
 	type AgentTool,
+	type AgentToolCall,
 	type AgentToolCallOutcome,
 	type BeforeToolCallContext,
 	type BeforeToolCallResult,
@@ -58,6 +60,7 @@ import {
 	streamSimple,
 } from "@earendil-works/pi-ai/compat";
 import { getThemeByName, theme } from "../modes/interactive/theme/theme.ts";
+import { raceWithAbortSignal } from "../utils/abort.ts";
 import { stripFrontmatter } from "../utils/frontmatter.ts";
 import { processImage } from "../utils/image-process.ts";
 import { sleep } from "../utils/sleep.ts";
@@ -115,7 +118,7 @@ import {
 	wrapRegisteredTools,
 } from "./extensions/index.ts";
 import { type BeforeAgentStartTrigger, emitSessionShutdownEvent } from "./extensions/runner.ts";
-import { createToolNameMatcher, isMcpToolName } from "./mcp-servers.ts";
+import { createToolNameMatcher, isMcpToolName, mcpCommandExecutors } from "./mcp-servers.ts";
 import { type BashExecutionMessage, type CustomMessage, convertToLlm } from "./messages.ts";
 import { ModelRegistry } from "./model-registry.ts";
 import type { ModelRuntime } from "./model-runtime.ts";
@@ -744,8 +747,9 @@ export class AgentSession {
 
 	/** `tool_call` handlers. `parentToolCallId` is set for calls another tool made. */
 	private async _beforeToolCall(
-		{ toolCall, args }: BeforeToolCallContext,
+		{ toolCall, args }: Pick<BeforeToolCallContext, "toolCall" | "args">,
 		parentToolCallId?: string,
+		signal?: AbortSignal,
 	): Promise<BeforeToolCallResult | undefined> {
 		const runner = this._extensionRunner;
 		if (!runner.hasHandlers("tool_call")) {
@@ -753,13 +757,16 @@ export class AgentSession {
 		}
 
 		try {
-			return await runner.emitToolCall({
-				type: "tool_call",
-				toolName: toolCall.name,
-				toolCallId: toolCall.id,
-				...(parentToolCallId ? { parentToolCallId } : {}),
-				input: args as Record<string, unknown>,
-			});
+			return await runner.emitToolCall(
+				{
+					type: "tool_call",
+					toolName: toolCall.name,
+					toolCallId: toolCall.id,
+					...(parentToolCallId ? { parentToolCallId } : {}),
+					input: args as Record<string, unknown>,
+				},
+				signal,
+			);
 		} catch (err) {
 			if (err instanceof Error) {
 				throw err;
@@ -770,23 +777,27 @@ export class AgentSession {
 
 	/** `tool_result` handlers and image normalization. `parentToolCallId` is set for calls another tool made. */
 	private async _afterToolCall(
-		{ toolCall, args, result, isError }: AfterToolCallContext,
+		{ toolCall, args, result, isError }: Pick<AfterToolCallContext, "toolCall" | "args" | "result" | "isError">,
 		parentToolCallId?: string,
+		signal?: AbortSignal,
 	): Promise<AfterToolCallResult | undefined> {
 		const runner = this._extensionRunner;
 		const hookResult = runner.hasHandlers("tool_result")
-			? await runner.emitToolResult({
-					type: "tool_result",
-					toolName: toolCall.name,
-					toolCallId: toolCall.id,
-					...(parentToolCallId ? { parentToolCallId } : {}),
-					input: args as Record<string, unknown>,
-					content: result.content,
-					details: result.details,
-					...(result.structuredContent === undefined ? {} : { structuredContent: result.structuredContent }),
-					isError,
-					usage: result.usage,
-				})
+			? await runner.emitToolResult(
+					{
+						type: "tool_result",
+						toolName: toolCall.name,
+						toolCallId: toolCall.id,
+						...(parentToolCallId ? { parentToolCallId } : {}),
+						input: args as Record<string, unknown>,
+						content: result.content,
+						details: result.details,
+						...(result.structuredContent === undefined ? {} : { structuredContent: result.structuredContent }),
+						isError,
+						usage: result.usage,
+					},
+					signal,
+				)
 			: undefined;
 
 		const content = hookResult?.content ?? result.content ?? [];
@@ -849,6 +860,70 @@ export class AgentSession {
 			},
 		});
 		return this._nestedToolCalls.execute(parentToolCallId, name, args, options);
+	}
+
+	private async _callReadOnlyMcpTool(
+		name: string,
+		args: AgentToolCall["arguments"],
+		callerSignal?: AbortSignal,
+	): Promise<AgentToolCallOutcome> {
+		if (!this.settingsManager.isProjectTrusted() || !this.isIdle) {
+			throw new Error("Command MCP calls require an idle, trusted session");
+		}
+		const registration = this._toolDefinitions.get(name);
+		const tool = this._getCallableTools().find((candidate) => candidate.name === name);
+		const annotations = registration?.definition.annotations;
+		const pin = registration && mcpCommandExecutors.get(registration.definition);
+		if (
+			!tool ||
+			!pin ||
+			!isMcpToolName(name) ||
+			registration?.sourceInfo.path !== `${BUILTIN_PATH_PREFIX}mcp` ||
+			annotations?.readOnlyHint !== true ||
+			annotations.destructiveHint === true
+		) {
+			throw new Error(`MCP tool ${name} is not available for read-only command calls`);
+		}
+		const runner = this._extensionRunner;
+		const pinned = pin(() => {
+			runner.assertActive();
+			if (
+				runner !== this._extensionRunner ||
+				this._toolDefinitions.get(name)?.definition !== registration.definition ||
+				!this._getCallableTools().some((candidate) => candidate.name === name) ||
+				!this.settingsManager.isProjectTrusted() ||
+				!this.isIdle
+			) {
+				throw new Error("The MCP tool or command session changed");
+			}
+		});
+		const timeout = AbortSignal.timeout(10_000);
+		const signal = callerSignal ? AbortSignal.any([callerSignal, timeout]) : timeout;
+		const operation = runToolCall(
+			{ type: "toolCall", id: randomUUID(), name, arguments: args },
+			{
+				tools: [
+					{
+						...tool,
+						execute: pinned.execute,
+					},
+				],
+				context: { messages: this.agent.state.messages, tools: this.agent.state.tools },
+				signal,
+				beforeToolCall: (context) => this._beforeToolCall(context, undefined, signal),
+				afterToolCall: (context) => {
+					runner.assertActive();
+					return this._afterToolCall(context, undefined, signal);
+				},
+			},
+		);
+		const outcome = await raceWithAbortSignal(operation, signal);
+		runner.assertActive();
+		const retired = pinned.checkOutcome(outcome.isError);
+		// A result hook must not turn a locally retired connection's failure into success.
+		return retired === undefined
+			? outcome
+			: { ...outcome, isError: true, result: { content: [{ type: "text", text: retired }], details: {} } };
 	}
 
 	/** Whether `projection`, the current session projection, exceeds the compaction threshold of `model`. */
@@ -3702,6 +3777,7 @@ export class AgentSession {
 				getSystemPrompt: () => this.systemPrompt,
 				getSystemPromptOptions: () => this._baseSystemPromptOptions,
 				executeTool: (callerId, name, args, options) => this._executeNestedToolCall(callerId, name, args, options),
+				callReadOnlyMcpTool: (name, args, signal) => this._callReadOnlyMcpTool(name, args, signal),
 				getCallableTools: () => this._getCallableTools(),
 			},
 			{

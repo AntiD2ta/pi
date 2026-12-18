@@ -7,11 +7,13 @@ import { renderToolOutputType } from "@earendil-works/pi-codemode/declarations";
 import {
 	createMcpResultSchema,
 	createMcpToolName,
+	isJsonRpcRequest,
 	type JsonRpcMessage,
 	LATEST_PROTOCOL_VERSION,
 	McpAuthRequiredError,
 	McpHttpError,
 	McpSessionExpiredError,
+	type Tool,
 } from "@earendil-works/pi-mcp";
 import { createInMemoryTransportPair, type InMemoryTransport } from "@earendil-works/pi-mcp/testing";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -456,7 +458,13 @@ describe("MCP connections", () => {
 
 	/** In-memory server that answers initialize, tools/list, and tools/call with "ok". */
 	function createTransport(
-		options: { expireFirstCall?: boolean; methods?: string[]; noTools?: boolean; resources?: boolean } = {},
+		options: {
+			expireFirstCall?: boolean;
+			methods?: string[];
+			noTools?: boolean;
+			resources?: boolean;
+			tools?: Tool[];
+		} = {},
 	) {
 		const pair = createInMemoryTransportPair();
 		servers.push(pair.server);
@@ -480,7 +488,7 @@ describe("MCP connections", () => {
 					: message.method === "tools/list"
 						? options.noTools
 							? { jsonrpc: "2.0", id: message.id, error: { code: -32601, message: "Method not found" } }
-							: { jsonrpc: "2.0", id: message.id, result: { tools: [] } }
+							: { jsonrpc: "2.0", id: message.id, result: { tools: options.tools ?? [] } }
 						: message.method === "resources/read"
 							? { jsonrpc: "2.0", id: message.id, result: { contents: [{ uri: "docs://a", text: "ok" }] } }
 							: { jsonrpc: "2.0", id: message.id, result: { content: [{ type: "text", text: "ok" }] } };
@@ -891,6 +899,50 @@ for await (const line of createInterface({ input: process.stdin })) {
 		await expect(connection.getClient()).rejects.toThrow('MCP server "fake" requires sign-in. Run /mcp to sign in.');
 		expect(connection.state).toBe("needs-auth");
 		await connection.close();
+	});
+
+	it("records a pinned client's auth rejection without reopening the connection", async () => {
+		const { connection, opened } = connect(
+			{ name: "fake", config: { url: "http://unused.invalid" }, source: "test" },
+			[
+				() => {
+					const transport = createTransport({
+						tools: [
+							{
+								name: "read",
+								inputSchema: { type: "object" },
+								annotations: { readOnlyHint: true },
+							},
+						],
+					});
+					const send = transport.send.bind(transport);
+					transport.send = async (message, options) => {
+						if (isJsonRpcRequest(message) && message.method === "tools/call") {
+							options?.consumePermit?.();
+							throw new McpAuthRequiredError(
+								new Response(null, {
+									status: 403,
+									headers: { "www-authenticate": 'Bearer error="insufficient_scope", scope="read:docs"' },
+								}),
+							);
+						}
+						return send(message, options);
+					};
+					return transport;
+				},
+			],
+		);
+		try {
+			const client = await connection.getClient();
+			const pinned = connection.pinCommandTool(connection.tools[0], () => {});
+			await expect(pinned.callTool("read", {}, {})).rejects.toThrow("requires sign-in");
+			expect(connection.state).toBe("needs-auth");
+			expect(connection.challenge).toMatchObject({ error: "insufficient_scope", scope: "read:docs" });
+			expect(client.connectionState).toBe("closed");
+			expect(opened()).toBe(1);
+		} finally {
+			await connection.close();
+		}
 	});
 
 	it("sends the provider token and asks for the provider login when the server rejects it", async () => {
