@@ -20,6 +20,8 @@ import {
 } from "@earendil-works/pi-ai";
 import { getDefaultStreamFn } from "./stream-fn.ts";
 import type {
+	AfterToolCallContext,
+	AfterToolCallResult,
 	AgentContext,
 	AgentEvent,
 	AgentLoopConfig,
@@ -28,6 +30,8 @@ import type {
 	AgentToolCall,
 	AgentToolCallOutcome,
 	AgentToolResult,
+	BeforeToolCallContext,
+	BeforeToolCallResult,
 	PrepareNextTurnContext,
 	StreamFn,
 } from "./types.ts";
@@ -547,6 +551,7 @@ async function executeToolCallsSequential(
 ): Promise<ExecutedToolCallBatch> {
 	const finalizedCalls: FinalizedToolCallOutcome[] = [];
 	const messages: ToolResultMessage[] = [];
+	const hooks = bindAssistantToolHooks(config, assistantMessage);
 
 	for (const toolCall of toolCalls) {
 		await emit({
@@ -556,7 +561,7 @@ async function executeToolCallsSequential(
 			args: toolCall.arguments,
 		});
 
-		const preparation = await prepareToolCall(currentContext, assistantMessage, toolCall, config, signal);
+		const preparation = await prepareToolCall(currentContext, toolCall, hooks, signal);
 		let finalized: FinalizedToolCallOutcome;
 		if (preparation.kind === "immediate") {
 			finalized = {
@@ -566,14 +571,7 @@ async function executeToolCallsSequential(
 			};
 		} else {
 			const executed = await executePreparedToolCall(preparation, signal, emitToolExecutionUpdate(toolCall, emit));
-			finalized = await finalizeExecutedToolCall(
-				currentContext,
-				assistantMessage,
-				preparation,
-				executed,
-				config,
-				signal,
-			);
+			finalized = await finalizeExecutedToolCall(currentContext, preparation, executed, hooks, signal);
 		}
 
 		await emitToolExecutionEnd(finalized, emit);
@@ -598,6 +596,7 @@ async function executeToolCallsParallel(
 	emit: AgentEventSink,
 ): Promise<ExecutedToolCallBatch> {
 	const finalizedCalls: FinalizedToolCallEntry[] = [];
+	const hooks = bindAssistantToolHooks(config, assistantMessage);
 
 	for (const toolCall of toolCalls) {
 		await emit({
@@ -607,7 +606,7 @@ async function executeToolCallsParallel(
 			args: toolCall.arguments,
 		});
 
-		const preparation = await prepareToolCall(currentContext, assistantMessage, toolCall, config, signal);
+		const preparation = await prepareToolCall(currentContext, toolCall, hooks, signal);
 		if (preparation.kind === "immediate") {
 			const finalized = {
 				toolCall,
@@ -630,14 +629,7 @@ async function executeToolCallsParallel(
 				return finalized;
 			}
 			const executed = await executePreparedToolCall(preparation, signal, emitToolExecutionUpdate(toolCall, emit));
-			const finalized = await finalizeExecutedToolCall(
-				currentContext,
-				assistantMessage,
-				preparation,
-				executed,
-				config,
-				signal,
-			);
+			const finalized = await finalizeExecutedToolCall(currentContext, preparation, executed, hooks, signal);
 			await emitToolExecutionEnd(finalized, emit);
 			return finalized;
 		});
@@ -683,6 +675,27 @@ type FinalizedToolCallOutcome = AgentToolCallOutcome;
 /** The `beforeToolCall` and `afterToolCall` hooks of {@link AgentLoopConfig}. */
 export type ToolCallHooks = Pick<AgentLoopConfig, "beforeToolCall" | "afterToolCall">;
 
+interface StandaloneToolCallHooks {
+	beforeToolCall?: (
+		context: Omit<BeforeToolCallContext, "assistantMessage">,
+		signal?: AbortSignal,
+	) => Promise<BeforeToolCallResult | undefined>;
+	afterToolCall?: (
+		context: Omit<AfterToolCallContext, "assistantMessage">,
+		signal?: AbortSignal,
+	) => Promise<AfterToolCallResult | undefined>;
+}
+
+function bindAssistantToolHooks(
+	{ beforeToolCall, afterToolCall }: ToolCallHooks,
+	assistantMessage: AssistantMessage,
+): StandaloneToolCallHooks {
+	return {
+		beforeToolCall: beforeToolCall && ((context, signal) => beforeToolCall({ ...context, assistantMessage }, signal)),
+		afterToolCall: afterToolCall && ((context, signal) => afterToolCall({ ...context, assistantMessage }, signal)),
+	};
+}
+
 type ToolUpdateSink = (partialResult: AgentToolResult<any>) => Promise<void> | void;
 
 type FinalizedToolCallEntry = FinalizedToolCallOutcome | (() => Promise<FinalizedToolCallOutcome>);
@@ -707,9 +720,8 @@ function prepareToolCallArguments(tool: AgentTool<any>, toolCall: AgentToolCall)
 
 async function prepareToolCall(
 	currentContext: AgentContext,
-	assistantMessage: AssistantMessage,
 	toolCall: AgentToolCall,
-	config: ToolCallHooks,
+	config: StandaloneToolCallHooks,
 	signal: AbortSignal | undefined,
 	tools: readonly AgentTool<any>[] = currentContext.tools ?? [],
 ): Promise<PreparedToolCall | ImmediateToolCallOutcome> {
@@ -737,7 +749,6 @@ async function prepareToolCall(
 		if (config.beforeToolCall) {
 			const beforeResult = await config.beforeToolCall(
 				{
-					assistantMessage,
 					toolCall,
 					args: validatedArgs,
 					context: currentContext,
@@ -789,16 +800,23 @@ function emitToolExecutionUpdate(toolCall: AgentToolCall, emit: AgentEventSink):
 		});
 }
 
-/** Options for {@link runToolCall}. */
-export interface RunToolCallOptions extends ToolCallHooks {
+interface ToolCallExecutionOptions {
 	/** Tools the call resolves against. */
 	tools: readonly AgentTool<any>[];
-	/** Passed to the hooks as the message that issued the call. */
-	assistantMessage: AssistantMessage;
 	/** Passed to the hooks as the current agent context. */
 	context: AgentContext;
 	signal?: AbortSignal;
 	onUpdate?: ToolUpdateSink;
+}
+
+/** Options for {@link runToolCall} when an assistant message issued the call. */
+export interface RunToolCallOptions extends ToolCallExecutionOptions, ToolCallHooks {
+	/** Passed to the hooks as the message that issued the call. */
+	assistantMessage: AssistantMessage;
+}
+
+interface RunStandaloneToolCallOptions extends ToolCallExecutionOptions, StandaloneToolCallHooks {
+	assistantMessage?: undefined;
 }
 
 /**
@@ -811,14 +829,18 @@ export interface RunToolCallOptions extends ToolCallHooks {
  * calls, and thrown errors come back as `isError: true`. An aborted `signal` is checked first,
  * before the hooks run.
  */
-export async function runToolCall(toolCall: AgentToolCall, options: RunToolCallOptions): Promise<AgentToolCallOutcome> {
-	const { assistantMessage, context, signal } = options;
-	const preparation = await prepareToolCall(context, assistantMessage, toolCall, options, signal, options.tools);
+export async function runToolCall(
+	toolCall: AgentToolCall,
+	options: RunToolCallOptions | RunStandaloneToolCallOptions,
+): Promise<AgentToolCallOutcome> {
+	const { context, signal } = options;
+	const hooks = options.assistantMessage ? bindAssistantToolHooks(options, options.assistantMessage) : options;
+	const preparation = await prepareToolCall(context, toolCall, hooks, signal, options.tools);
 	if (preparation.kind === "immediate") {
 		return { toolCall, result: preparation.result, isError: preparation.isError };
 	}
 	const executed = await executePreparedToolCall(preparation, signal, options.onUpdate ?? (() => {}));
-	return finalizeExecutedToolCall(context, assistantMessage, preparation, executed, options, signal);
+	return finalizeExecutedToolCall(context, preparation, executed, hooks, signal);
 }
 
 async function executePreparedToolCall(
@@ -861,10 +883,9 @@ async function executePreparedToolCall(
 
 async function finalizeExecutedToolCall(
 	currentContext: AgentContext,
-	assistantMessage: AssistantMessage,
 	prepared: PreparedToolCall,
 	executed: ExecutedToolCallOutcome,
-	config: ToolCallHooks,
+	config: StandaloneToolCallHooks,
 	signal: AbortSignal | undefined,
 ): Promise<FinalizedToolCallOutcome> {
 	let result = executed.result;
@@ -874,7 +895,6 @@ async function finalizeExecutedToolCall(
 		try {
 			const afterResult = await config.afterToolCall(
 				{
-					assistantMessage,
 					toolCall: prepared.toolCall,
 					args: prepared.args,
 					result,

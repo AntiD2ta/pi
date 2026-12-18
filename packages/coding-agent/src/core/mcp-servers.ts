@@ -7,10 +7,20 @@
  * pi-mcp's shared `mcpServers` fields and pi's own), as validated here.
  */
 
+import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { validateMcpServerConfig as validateMcpServerFields } from "@earendil-works/pi-mcp";
 import type { McpHttpServerEntry, McpStdioServerEntry } from "./mcp-config-schema.ts";
 
 export type { McpOAuthConfig } from "./mcp-config-schema.ts";
+
+/** Captures a connected native MCP tool for a command before the permission hooks run. */
+export const mcpCommandExecutors = new WeakMap<
+	object,
+	(assertRegistration: () => void) => {
+		execute: AgentTool["execute"];
+		checkOutcome: (isError: boolean) => string | undefined;
+	}
+>();
 
 /**
  * Regular expression for a tool name pattern where `*` matches any characters, as `toolExposure`,

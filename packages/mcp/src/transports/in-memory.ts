@@ -1,7 +1,8 @@
-import { type JsonRpcMessage, McpConnectionClosedError } from "../protocol/jsonrpc.ts";
-import { type McpTransport, TransportEvents } from "./transport.ts";
+import { type JsonRpcMessage, McpAbortError, McpConnectionClosedError } from "../protocol/jsonrpc.ts";
+import { type McpTransport, type McpTransportSendOptions, TransportEvents } from "./transport.ts";
 
 export class InMemoryTransport extends TransportEvents implements McpTransport {
+	readonly supportsSingleSend = true;
 	private peer: InMemoryTransport | undefined;
 	private started = false;
 	private closed = false;
@@ -16,11 +17,13 @@ export class InMemoryTransport extends TransportEvents implements McpTransport {
 		this.started = true;
 	}
 
-	async send(message: JsonRpcMessage): Promise<void> {
+	async send(message: JsonRpcMessage, { signal, consumePermit }: McpTransportSendOptions = {}): Promise<void> {
 		if (!this.started || this.closed) throw new McpConnectionClosedError();
 		const peer = this.peer;
 		if (!peer?.started || peer.closed) throw new McpConnectionClosedError("In-memory MCP peer is not connected");
 		const copy = structuredClone(message);
+		if (signal?.aborted) throw new McpAbortError();
+		consumePermit?.();
 		queueMicrotask(() => peer.deliver(copy));
 	}
 

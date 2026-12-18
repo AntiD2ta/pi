@@ -1,9 +1,9 @@
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import process from "node:process";
 import crossSpawn from "cross-spawn";
-import { type JsonRpcMessage, McpConnectionClosedError } from "../protocol/jsonrpc.ts";
+import { type JsonRpcMessage, McpAbortError, McpConnectionClosedError } from "../protocol/jsonrpc.ts";
 import { JsonRpcLineReader } from "./lines.ts";
-import { type McpTransport, TransportEvents } from "./transport.ts";
+import { type McpTransport, type McpTransportSendOptions, TransportEvents } from "./transport.ts";
 
 const DEFAULT_CLOSE_TIMEOUT_MS = 2_000;
 /** How long a server gets to exit on its own after stdin closes, before it is sent SIGTERM. */
@@ -81,6 +81,7 @@ export interface StdioTransportOptions {
 }
 
 export class StdioTransport extends TransportEvents implements McpTransport {
+	readonly supportsSingleSend = true;
 	readonly options: Readonly<StdioTransportOptions>;
 	private child: ChildProcess | undefined;
 	private readonly lines: JsonRpcLineReader;
@@ -162,11 +163,13 @@ export class StdioTransport extends TransportEvents implements McpTransport {
 		});
 	}
 
-	async send(message: JsonRpcMessage): Promise<void> {
+	async send(message: JsonRpcMessage, { signal, consumePermit }: McpTransportSendOptions = {}): Promise<void> {
 		const stdin = this.child?.stdin;
 		if (!this.started || this.closed || !stdin?.writable) throw new McpConnectionClosedError();
 		const payload = `${JSON.stringify(message)}\n`;
 		await new Promise<void>((resolve, reject) => {
+			if (signal?.aborted) throw new McpAbortError();
+			consumePermit?.();
 			stdin.write(payload, (error) => (error ? reject(error) : resolve()));
 		});
 	}

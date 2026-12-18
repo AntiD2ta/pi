@@ -10,6 +10,7 @@ import {
 	McpTimeoutError,
 	type McpTransport,
 } from "../src/index.ts";
+import { HEADER_MISMATCH_ERROR_CODE } from "../src/protocol/stateless.ts";
 import { createInMemoryTransportPair, type InMemoryTransport } from "../src/testing/index.ts";
 
 interface TestServer {
@@ -385,10 +386,11 @@ async function connectStateless(
 	const sent: { method: string; headers: Record<string, string> | undefined }[] = [];
 	const transport: McpTransport = {
 		sendsHeaders: options.sendsHeaders ?? true,
+		supportsSingleSend: clientTransport.supportsSingleSend,
 		start: () => clientTransport.start(),
 		send: (message, sendOptions) => {
 			if ("method" in message) sent.push({ method: message.method, headers: sendOptions?.headers });
-			return clientTransport.send(message);
+			return clientTransport.send(message, sendOptions);
 		},
 		close: () => clientTransport.close(),
 		onMessage: (listener) => clientTransport.onMessage(listener),
@@ -562,6 +564,33 @@ describe("McpClient on the stateless revision (2026-07-28)", () => {
 		// Every attempt is a new request.
 		expect(new Set(calls.map((request) => request.id)).size).toBe(2);
 		await client.close();
+	});
+
+	it.each(["header mismatch", "input required"])("does not replay a guarded call after %s", async (reason) => {
+		const { client, server } = await connectStateless();
+		const roots = vi.fn(() => ({ roots: [] }));
+		client.setRequestHandler("roots/list", roots);
+		server.setHandler("tools/list", () => ({ tools: [] }));
+		server.setHandler("tools/call", () => {
+			if (reason === "header mismatch") throw new McpError(HEADER_MISMATCH_ERROR_CODE, reason);
+			return { resultType: "input_required", inputRequests: { roots: { method: "roots/list" } } };
+		});
+		const before = server.messages.length;
+		const authorizeSend = vi.fn();
+		try {
+			await expect(client.callTool("read", {}, { authorizeSend })).rejects.toThrow(
+				reason === "header mismatch" ? "header mismatch" : "needs more than a single send",
+			);
+			expect(
+				requestsOf(server)
+					.slice(before)
+					.map((request) => request.method),
+			).toEqual(["tools/call"]);
+			expect(authorizeSend).toHaveBeenCalledOnce();
+			expect(roots).not.toHaveBeenCalled();
+		} finally {
+			await client.close();
+		}
 	});
 
 	it("fails requests that ask for input the client does not provide, or that never complete", async () => {

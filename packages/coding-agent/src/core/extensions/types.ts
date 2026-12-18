@@ -11,6 +11,7 @@
 import type {
 	AgentMessage,
 	AgentTool,
+	AgentToolCall,
 	AgentToolCallOutcome,
 	AgentToolResult,
 	AgentToolUpdateCallback,
@@ -419,7 +420,7 @@ export interface ExtensionContext {
 	isIdle(): boolean;
 	/** Whether project-local trust is active for this context. */
 	isProjectTrusted(): boolean;
-	/** The current abort signal, or undefined when the agent is not streaming. */
+	/** The active turn's abort signal, or the command's cancellation signal in command MCP tool hooks. */
 	signal: AbortSignal | undefined;
 	/** Abort the current agent operation */
 	abort(): void;
@@ -470,6 +471,13 @@ export interface ExtensionToolContext extends ExtensionContext {
  * Includes session control methods only safe in user-initiated commands.
  */
 export interface ExtensionCommandContext extends ExtensionContext {
+	/** Call an available built-in MCP tool advertised as read-only, through the regular permission hooks, without starting a turn. */
+	callReadOnlyMcpTool(
+		name: string,
+		args: AgentToolCall["arguments"],
+		signal?: AbortSignal,
+	): Promise<AgentToolCallOutcome>;
+
 	/** Get the current base system-prompt construction options. */
 	getSystemPromptOptions(): BuildSystemPromptOptions;
 
@@ -2330,6 +2338,8 @@ export interface ExtensionContextActions {
 	) => Promise<AgentToolCallOutcome>;
 	/** Backs `ExtensionToolContext.tools`. */
 	getCallableTools?: () => readonly AgentTool[];
+	/** Backs `ExtensionCommandContext.callReadOnlyMcpTool`. */
+	callReadOnlyMcpTool?: ExtensionCommandContext["callReadOnlyMcpTool"];
 }
 
 /**

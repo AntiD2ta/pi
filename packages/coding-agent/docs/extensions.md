@@ -1229,7 +1229,7 @@ For non-chat models, `findOfType()`, `getModelsOfType()`, `getAvailableOfType()`
 
 ### ctx.signal
 
-The current agent abort signal, or `undefined` when no agent turn is active.
+The current agent abort signal, or `undefined` outside an active turn. Tool hooks for a command MCP call receive that command’s cancellation signal even without an active turn.
 
 Use this for abort-aware nested work started by extension handlers, for example:
 - `fetch(..., { signal: ctx.signal })`
@@ -1320,6 +1320,14 @@ pi.on("before_agent_start", (event, ctx) => {
 ## ExtensionCommandContext
 
 Command handlers receive `ExtensionCommandContext`, which extends `ExtensionContext` with session control methods. These are only available in commands because they can deadlock if called from event handlers.
+
+### ctx.callReadOnlyMcpTool(name, args, signal?)
+
+Call a registered built-in MCP tool from an idle, trusted session, without starting a model turn or adding messages to the transcript. The tool must be callable in this session, advertise `readOnlyHint: true`, and not advertise `destructiveHint: true`. Pi still validates the arguments and runs the `tool_call` and `tool_result` hooks.
+
+Pass the registered tool name, such as `mcp__docs__search`, and the MCP tool arguments. Pi returns the standard tool outcome, including `isError` for a blocked or failed execution. The method rejects if the tool is unavailable, the session cannot make the call, or the call is aborted. It has a ten-second limit; an optional abort signal can end it earlier. It sends the call at most once, only on the client and tool that passed the permission checks. It does not sign in, wait for unregistered tools, reconnect, follow redirects, or retry the call.
+
+On an HTTP event stream the matching reply settles the call. Pi does not answer server requests on the call's HTTP response. Server notifications can still trigger normal background work, such as refreshing the tool list.
 
 ### ctx.getSystemPromptOptions()
 

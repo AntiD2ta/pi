@@ -541,6 +541,128 @@ describe("StreamableHttpTransport", () => {
 		await client.close();
 	});
 
+	it("checks the guarded call after awaiting its token, before sending anything", async () => {
+		const { url, requests } = await startServer(protocolHandler);
+		const tokenRequested = Promise.withResolvers<void>();
+		const token = Promise.withResolvers<string>();
+		let waitForToken = false;
+		let current = true;
+		const client = new McpClient({ name: "http-test", version: "1.0.0" });
+		await client.connect(
+			new StreamableHttpTransport({
+				url,
+				openGetStream: false,
+				authProvider: {
+					token: async () => {
+						if (!waitForToken) return "existing";
+						tokenRequested.resolve();
+						return token.promise;
+					},
+				},
+			}),
+		);
+		waitForToken = true;
+		try {
+			const call = client.callTool(
+				"echo",
+				{},
+				{
+					authorizeSend: () => {
+						if (!current) throw new Error("no longer authorized");
+					},
+				},
+			);
+			await tokenRequested.promise;
+			current = false;
+			token.resolve("existing");
+			await expect(call).rejects.toThrow("no longer authorized");
+			expect(requests.map(({ message }) => message?.method)).toEqual(["initialize", "notifications/initialized"]);
+		} finally {
+			await client.close();
+		}
+	});
+
+	it.each([401, 403, 307, 421, 200])(
+		"does not send again after a guarded HTTP response with status %i",
+		async (status) => {
+			const attempts: string[] = [];
+			const { url } = await startServer(async (request, response, requests) => {
+				if (request.method === "GET") attempts.push("GET");
+				if (request.method !== "POST") return protocolHandler(request, response, requests);
+				const body = await readBody(request);
+				const message = JSON.parse(body) as Record<string, unknown>;
+				if (message.method !== "tools/call") return protocolHandler(request, response, requests, message);
+				expect(request.headers["content-length"]).toBe(String(Buffer.byteLength(body)));
+				expect(request.headers["transfer-encoding"]).toBeUndefined();
+				attempts.push(request.url ?? "");
+				if (attempts.length > 1) return protocolHandler(request, response, requests, message);
+				if (status === 200)
+					response.writeHead(status, { "content-type": "text/event-stream" }).end("id: 1\nretry: 0\ndata:\n\n");
+				else if (status === 307) response.writeHead(status, { location: "/redirected" }).end();
+				else if (status === 421) response.writeHead(status).end();
+				else response.writeHead(status, { "www-authenticate": 'Bearer error="insufficient_scope"' }).end();
+			});
+			const onUnauthorized = vi.fn(async () => {});
+			const client = new McpClient({ name: "http-test", version: "1.0.0" });
+			await client.connect(
+				new StreamableHttpTransport({
+					url,
+					openGetStream: false,
+					authProvider: { token: async () => "existing", onUnauthorized },
+				}),
+			);
+			const authorizeSend = vi.fn();
+			try {
+				const call = expect(client.callTool("echo", { text: "café" }, { authorizeSend })).rejects;
+				if (status === 401 || status === 403) await call.toMatchObject({ name: "McpAuthRequiredError", status });
+				else if (status === 421) await call.toMatchObject({ status });
+				else await call.toThrow(status === 307 ? /fetch failed/ : /stream ended without a response/);
+				expect(attempts).toEqual(["/mcp"]);
+				expect(authorizeSend).toHaveBeenCalledOnce();
+				expect(onUnauthorized).not.toHaveBeenCalled();
+			} finally {
+				await client.close();
+			}
+		},
+	);
+
+	it.each(["application/json", "text/event-stream"])(
+		"does not answer a server request from a guarded %s reply",
+		async (type) => {
+			const { url, requests } = await startServer(async (request, response, requests) => {
+				if (request.method !== "POST") return protocolHandler(request, response, requests);
+				const message = JSON.parse(await readBody(request)) as Record<string, unknown>;
+				if (message.method !== "tools/call") return protocolHandler(request, response, requests, message);
+				const events = [
+					{ jsonrpc: "2.0", id: "callback", method: "ping" },
+					{ jsonrpc: "2.0", id: message.id, result: { content: [] } },
+				];
+				response.writeHead(200, { "content-type": type });
+				response.end(
+					type === "application/json"
+						? JSON.stringify(events)
+						: events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""),
+				);
+			});
+			const client = new McpClient({ name: "http-test", version: "1.0.0" });
+			await client.connect(new StreamableHttpTransport({ url, openGetStream: false }));
+			const ping = vi.fn(() => ({}));
+			client.setRequestHandler("ping", ping);
+			try {
+				await expect(client.callTool("echo", {}, { authorizeSend: () => {} })).rejects.toThrow("server request");
+				expect(ping).not.toHaveBeenCalled();
+				expect(requests.some(({ message }) => message?.id === "callback")).toBe(false);
+				expect(await client.callTool("echo")).toEqual({ content: [] });
+				await vi.waitFor(() =>
+					expect(requests.filter(({ message }) => message?.id === "callback")).toHaveLength(1),
+				);
+				expect(ping).toHaveBeenCalledOnce();
+			} finally {
+				await client.close();
+			}
+		},
+	);
+
 	// #10598: a request cancelled or timed out while waiting for a shared refresh must not be retried.
 	it("does not retry requests that were cancelled while authorization was recovering", async () => {
 		let token = "old";

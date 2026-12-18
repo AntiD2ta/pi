@@ -5,6 +5,13 @@ import { join } from "path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 let resolvedBranch = "main";
+let ambiguousBranch = false;
+
+function symbolicRefOutput(args: readonly string[]): string {
+	if (!resolvedBranch) return "";
+	const prefix = args.includes("--short") ? (ambiguousBranch ? "heads/" : "") : "refs/heads/";
+	return `${prefix}${resolvedBranch}\n`;
+}
 
 vi.mock("child_process", () => ({
 	execFile: vi.fn(
@@ -15,15 +22,7 @@ vi.mock("child_process", () => ({
 			callback: (error: Error | null, stdout: string, stderr: string) => void,
 		) => {
 			if (args[1] === "symbolic-ref") {
-				setTimeout(
-					() =>
-						callback(
-							resolvedBranch ? null : new Error("detached"),
-							resolvedBranch ? `${resolvedBranch}\n` : "",
-							"",
-						),
-					0,
-				);
+				setTimeout(() => callback(resolvedBranch ? null : new Error("detached"), symbolicRefOutput(args), ""), 0);
 				return;
 			}
 			setTimeout(() => callback(new Error("unsupported"), "", ""), 0);
@@ -31,7 +30,7 @@ vi.mock("child_process", () => ({
 	),
 	spawnSync: vi.fn((_command: string, args: readonly string[]) => {
 		if (args[1] === "symbolic-ref") {
-			return { status: resolvedBranch ? 0 : 1, stdout: resolvedBranch ? `${resolvedBranch}\n` : "", stderr: "" };
+			return { status: resolvedBranch ? 0 : 1, stdout: symbolicRefOutput(args), stderr: "" };
 		}
 		return { status: 1, stdout: "", stderr: "" };
 	}),
@@ -101,6 +100,7 @@ describe("FooterDataProvider reftable branch detection", () => {
 		originalCwd = process.cwd();
 		tempDir = mkdtempSync(join(tmpdir(), "footer-data-provider-"));
 		resolvedBranch = "main";
+		ambiguousBranch = false;
 		vi.mocked(spawnSync).mockClear();
 		vi.mocked(execFile).mockClear();
 	});
@@ -136,7 +136,7 @@ describe("FooterDataProvider reftable branch detection", () => {
 			expect(provider.getGitBranch()).toBe("main");
 			expect(vi.mocked(spawnSync)).toHaveBeenCalledWith(
 				"git",
-				["--no-optional-locks", "symbolic-ref", "--quiet", "--short", "HEAD"],
+				["--no-optional-locks", "symbolic-ref", "--quiet", "HEAD"],
 				expect.objectContaining({
 					cwd: expect.stringMatching(/repo$/),
 					encoding: "utf8",
@@ -245,6 +245,24 @@ describe("FooterDataProvider reftable branch detection", () => {
 			expect(onBranchChange).toHaveBeenCalledTimes(1);
 		} finally {
 			provider.dispose();
+		}
+	});
+
+	it("reports exact reftable branch names when a tag forces Git to disambiguate a short ref", async () => {
+		vi.useFakeTimers();
+		const { worktreeDir } = createReftableWorktree(tempDir);
+		process.chdir(worktreeDir);
+		resolvedBranch = "topic";
+		ambiguousBranch = true;
+		const provider = new FooterDataProvider(worktreeDir);
+		try {
+			const initial = provider.getGitBranch();
+			resolvedBranch = "another/topic";
+			await vi.advanceTimersByTimeAsync(151);
+			expect([initial, provider.getGitBranch()]).toEqual(["topic", "another/topic"]);
+		} finally {
+			provider.dispose();
+			vi.useRealTimers();
 		}
 	});
 

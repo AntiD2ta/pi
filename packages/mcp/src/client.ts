@@ -52,7 +52,7 @@ import {
 	type Tool,
 } from "./protocol/types.ts";
 import { jsonRpcErrorIn, McpHttpError } from "./transports/streamable-http.ts";
-import type { McpTransport } from "./transports/transport.ts";
+import type { McpTransport, McpTransportSendOptions } from "./transports/transport.ts";
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const MAX_LIST_PAGES = 1_000;
@@ -592,18 +592,32 @@ export class McpClient {
 	 * Call a tool. On the stateless revision, arguments the tool marks with `x-mcp-header` go into
 	 * `Mcp-Param-*` headers too; when the server reports that they do not match, the tools are listed
 	 * again for their current annotations and the call is sent once more.
+	 * With `authorizeSend`, instead check authorization immediately before dispatch and allow only
+	 * one send. Do not retry, resume, or answer a request for more input on behalf of this call.
 	 */
 	async callTool(
 		name: string,
 		args?: Record<string, unknown>,
-		options: McpRequestOptions = {},
+		options: McpRequestOptions & { authorizeSend?: () => undefined } = {},
 	): Promise<CallToolResult> {
 		const params = { name, ...(args === undefined ? {} : { arguments: args }) };
+		const { authorizeSend } = options;
+		let consumed = false;
+		const consumePermit =
+			authorizeSend &&
+			(() => {
+				if (consumed) throw new Error("MCP single send already attempted");
+				consumed = true;
+				return authorizeSend();
+			});
 		const call = async () => {
 			const bindings = this.toolHeaders.get(name);
 			const headers = bindings ? toolParamHeaders(bindings, args) : undefined;
-			return validateCallToolResult(await this.requestConnected("tools/call", params, options, headers));
+			return validateCallToolResult(
+				await this.requestConnected("tools/call", params, options, { headers, consumePermit }),
+			);
 		};
+		if (consumePermit) return call();
 		try {
 			return await call();
 		} catch (error) {
@@ -683,16 +697,17 @@ export class McpClient {
 		method: string,
 		params: Record<string, unknown> | undefined,
 		options: McpRequestOptions,
-		headers?: Record<string, string>,
+		send: McpTransportSendOptions = {},
 	): Promise<unknown> {
-		if (!this.stateless) return this.requestInternal(method, params, options, false, { headers });
+		if (!this.stateless) return this.requestInternal(method, params, options, false, send);
 		let input: Record<string, unknown> = {};
 		for (let round = 0; ; round++) {
 			const result = readStatelessResult(
 				method,
-				await this.requestInternal(method, { ...params, ...input }, options, false, { headers }),
+				await this.requestInternal(method, { ...params, ...input }, options, false, send),
 			);
 			if (result.kind === "complete") return result.result;
+			if (send.consumePermit) throw invalid(`MCP ${method} result needs more than a single send`);
 			if (round + 1 >= MAX_INPUT_ROUNDS) {
 				throw new Error(`MCP ${method} still asks for input after ${MAX_INPUT_ROUNDS} rounds`);
 			}
@@ -745,13 +760,15 @@ export class McpClient {
 		params: Record<string, unknown> | undefined,
 		options: McpRequestOptions,
 		allowConnecting: boolean,
-		send: { headers?: Record<string, string> | undefined; onId?: (id: JsonRpcId) => void } = {},
+		send: McpTransportSendOptions & { onId?: (id: JsonRpcId) => void } = {},
 	): Promise<unknown> {
 		const transport = this.requireTransport(allowConnecting);
 		if (options.signal?.aborted) throw new McpAbortError();
+		const { headers, consumePermit } = send;
+		if (consumePermit && !transport.supportsSingleSend)
+			throw new Error("MCP transport does not support single sends");
 		const id = this.nextRequestId++;
 		send.onId?.(id);
-		const { headers } = send;
 		const progressToken = options.onProgress ? id : undefined;
 		const metaParams = this.stateless ? withStatelessMeta(params, this.meta) : params;
 		const requestParams =
@@ -771,16 +788,16 @@ export class McpClient {
 				timeoutMs: options.timeoutMs ?? this.requestTimeoutMs(),
 				timer: undefined,
 				signal: options.signal,
-				// The spec forbids cancelling `initialize`.
 				onAbort: () =>
 					this.cancelPending(
 						id,
 						new McpAbortError(),
-						method !== "initialize",
+						entry.cancellable,
 						String(options.signal?.reason ?? "Aborted"),
 					),
 				sendController: new AbortController(),
-				cancellable: method !== "initialize",
+				// Initialize forbids cancellation notifications; a single send cannot send a second message.
+				cancellable: method !== "initialize" && !consumePermit,
 				onProgress: options.onProgress,
 				progressToken,
 			};
@@ -789,7 +806,11 @@ export class McpClient {
 			options.signal?.addEventListener("abort", entry.onAbort, { once: true });
 			this.armTimeout(id, entry);
 			transport
-				.send(message, { signal: entry.sendController.signal, ...(headers === undefined ? {} : { headers }) })
+				.send(message, {
+					signal: entry.sendController.signal,
+					...(headers === undefined ? {} : { headers }),
+					...(consumePermit ? { consumePermit } : {}),
+				})
 				.catch((error) => this.cancelPending(id, error, false));
 		});
 	}
